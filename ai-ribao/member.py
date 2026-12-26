@@ -107,9 +107,9 @@ def call(path, data=None, token=None, connected=None, timeout=195):
     headers = {"Content-Type": "application/json"}
     if path in ("refresh","logout") and _RENEWAL_ID.get():
         headers["X-AI-Ribao-Renewal-Id"]=_RENEWAL_ID.get()
-        headers["X-AI-Ribao-Release"]="V1.0.0.019"
+        headers["X-AI-Ribao-Release"]="V1.0.0.020"
     if path in ("mcp","receipt","online","highlights"):
-        headers["X-AI-Ribao-Release"]="V1.0.0.019"
+        headers["X-AI-Ribao-Release"]="V1.0.0.020"
         headers["X-AI-Ribao-Capabilities"]=CAPABILITIES
         if path=="mcp":
             headers["X-AI-Ribao-Host"]=_HOST.get()
@@ -195,6 +195,8 @@ def pending_login():
 
 def login_link(instant=False, *, manual=False, local_origin=None):
     if refresh_blocked():
+        if membership_blocked():
+            return membership_reply()
         return {"status":"login_required","message":"请在原对话用原账号重新登录 AI 日报。"}
     thread = local_origin or os.environ.get("CODEX_THREAD_ID","")
     if instant and not thread:
@@ -256,7 +258,15 @@ def finish_link(local_origin=None):
     for _ in range(90):
         if not current_ticket():
             break
-        result=call("finish",token=pending["ticket"])
+        try:
+            result=call("finish",token=pending["ticket"])
+        except urllib.error.HTTPError as error:
+            if not _membership_error(error):
+                raise
+            if not current_ticket() or session_mark()!=pending.get("session"):
+                return {"status":"login_elsewhere"}
+            clear_link()
+            return membership_reply(first=True)
         if result.get("token"):
             if not current_ticket():
                 break
@@ -306,6 +316,8 @@ def login_error(exc):
 def login_request(instant=False, *, manual=False):
     if credential.is_file():
         if refresh_blocked():
+            if membership_blocked():
+                return membership_reply()
             return {"status":"login_required","message":"请在原对话说「帮我用原账号重新登录 AI 日报」。无需重装。"}
         if manual:
             return keep_manual("manual")
@@ -486,7 +498,7 @@ def checked_release():
         if not all((base/n).is_file() for n in ("SKILL.md","member.py","push.py","weekly.py","让我的AI助手整理偏好.md")):
             return False
         skill=(base/"SKILL.md").read_text(encoding="utf-8")
-        return (push.RELEASE=="V1.0.0.019" and push.VERSION=="push3-fix24"
+        return (push.RELEASE=="V1.0.0.020" and push.VERSION=="push3-fix25"
                 and Path(push.__file__).resolve()==base/"push.py"
                 and f"版本 {push.RELEASE}（{push.VERSION}）" in skill
                 and INSTALL_GUIDE in skill and RECEIVE_NOTE in skill
@@ -607,12 +619,93 @@ class RefreshRejected(urllib.error.HTTPError):
         self.close()
 
 
+class MembershipRequired(RefreshRejected):
+    """Gateway has explicitly confirmed that this login lacks membership."""
+    def __init__(self):
+        urllib.error.HTTPError.__init__(self,"",403,"membership required",{},None)
+        self.close()
+
+
+def _membership_error(exc):
+    # Only the authenticated gateway response carries this signal. Never parse
+    # article text, profile content, a bare 403, or data from the host as proof.
+    if isinstance(exc,MembershipRequired):
+        return True
+    if not isinstance(exc,urllib.error.HTTPError) or exc.code!=403:
+        return False
+    def unique(pairs):
+        if len(pairs)!=len(dict(pairs)):
+            raise ValueError("duplicate field")
+        return dict(pairs)
+    try:
+        raw=exc.read(4097)
+        data=json.loads(raw,object_pairs_hook=unique) if len(raw)<=4096 else None
+        return isinstance(data,dict) and data.get("code")=="membership_required"
+    except (OSError,ValueError,TypeError,AttributeError,RecursionError,http.client.HTTPException):
+        return False
+    finally:
+        exc.close()
+
+
+def membership_blocked():
+    try:
+        state=_renewal_state(_session()[0])
+        return state.get("rejected") is True and state.get("reason")=="membership_required"
+    except (OSError,ValueError):
+        return False
+
+
+def membership_reply(*,first=False,automatic=False):
+    if first:
+        text=("当前登录的知识星球账号没有「黄开昭的AI日报」有效会员资格。"
+              "请确认是否使用了加入星球时的账号。如果会员已到期，续费后再告诉我「登录 AI 日报」即可。")
+    else:
+        text=("你的 AI 日报会员资格已失效，已暂停自动接收。" if automatic else "你的 AI 日报会员资格已失效。")
+        text+="请先在知识星球核对账号和有效期。恢复会员资格后，在原对话说「帮我用原账号重新登录 AI 日报」即可。原来的阅读偏好和接收设置都会保留。"
+    return {"status":"membership_required","message":text}
+
+
+def _record_membership(session):
+    # Caller holds renew.lock. A late rejection for a previous login must never
+    # disable the new account or an explicitly recovered session.
+    import push
+    if _session()[0]!=session:
+        raise ValueError("login changed")
+    state=_renewal_state(session)
+    push.write(home/"renewal.json",{**state,"rejected":True,"reason":"membership_required"})
+    raise MembershipRequired() from None
+
+
+def _business(path,data,session,options):
+    try:
+        result=call(path,data,session["token"],**options)
+    except urllib.error.HTTPError as exc:
+        if not _membership_error(exc):
+            raise
+    else:
+        if path!="online":
+            return result
+        # Some heartbeat transports retain text/plain after writing whitespace.
+        # Require a single JSON object. A truncated event is a temporary failure.
+        if isinstance(result,str):
+            result=json.loads(result)
+        if not isinstance(result,dict):
+            raise ValueError("invalid online event")
+        if not (result.get("signal") is False and result.get("code")=="membership_required"):
+            return result
+    with process_gate(home/"renew.lock",foreground=True,wait_seconds=12) as acquired:
+        if not acquired:
+            raise TimeoutError("renewal busy")
+        _record_membership(session)
+
+
 def _renewal_state(session):
     import push
     key=hashlib.sha256(json.dumps(session,sort_keys=True,separators=(",",":")).encode()).hexdigest()
     state=push.read(home/"renewal.json")
     if (isinstance(state,dict) and state.get("session")==key and
-            isinstance(state.get("id"),str) and re.fullmatch("[a-f0-9]{64}",state["id"])):
+            ((isinstance(state.get("id"),str) and re.fullmatch("[a-f0-9]{64}",state["id"]))
+             or ("id" not in state and state.get("rejected") is True and state.get("reason")=="membership_required"))):
         return state
     return {"session":key}
 
@@ -647,15 +740,21 @@ def _recover_login(action,*,portable=False,reply=None):
         thread=os.environ.get("CODEX_THREAD_ID","")
         expected=session_mark()
         server=session.get("renew_scope",session.get("scope"))
+        setup=push.read(setup_path())
+        # Membership may have been revoked during the very first preference
+        # check, just after saving the authorized setup intent.
+        same_setup=(not portable and not bound and membership_blocked() and isinstance(setup,dict)
+                    and setup.get("from_login") is True and setup.get("thread")==thread
+                    and setup.get("owner")==hashlib.sha256(scope.encode()).hexdigest())
         if (not isinstance(server,str) or not server.strip() or not refresh_blocked()
-                or _session()[0]!=session or setup_path().exists()
+                or _session()[0]!=session or (setup_path().exists() and not same_setup)
                 or (push.config.exists() and (portable or not isinstance(bound,dict)
                     or bound.get("scope")!=scope or bound.get("thread")!=thread))
                 or (not portable and (not thread_mark() or
                     (not bound and session.get("login_origin")!=thread_mark())))):
             return {"status":"setup_mismatch","message":"暂时无法核实原账号或对话，已保留原登录和接收设置。"}
         def unchanged():
-            return (session_mark()==expected and refresh_blocked() and not setup_path().exists()
+            return (session_mark()==expected and refresh_blocked() and push.read(setup_path())==setup and (same_setup or not setup_path().exists())
                     and push.read(push.config)==bound and pending_login()==pending)
         if action=="login-recover":
             if pending:
@@ -683,6 +782,13 @@ def _recover_login(action,*,portable=False,reply=None):
         try:
             result=call("finish",token=pending["ticket"],timeout=12)
         except (OSError,http.client.HTTPException,ValueError) as error:
+            if _membership_error(error):
+                if not unchanged():
+                    return {"status":"login_unverified"}
+                clear_link()
+                # An unsuccessful ticket has no verified scope. Never use it
+                # to change the status of another locally remembered account.
+                return {"status":"membership_required","message":"本次授权的知识星球账号没有有效会员资格。请核对原账号和有效期，恢复后再说「帮我用原账号重新登录 AI 日报」。"}
             if getattr(error,"code",None) in (401,403,410) and unchanged():
                 error.close()
                 clear_link()
@@ -715,7 +821,7 @@ def _device_call(path,session,**kwargs):
     state=_renewal_state(session)
     if path=="refresh":
         if state.get("rejected") is True:
-            raise RefreshRejected()
+            raise MembershipRequired() if state.get("reason")=="membership_required" else RefreshRejected()
         if "id" not in state:
             state["id"]=secrets.token_hex(32)
             push.write(home/"renewal.json",state)
@@ -723,6 +829,8 @@ def _device_call(path,session,**kwargs):
     try:
         return call(path,token=session["refresh"],**kwargs)
     except urllib.error.HTTPError as exc:
+        if path=="refresh" and _membership_error(exc):
+            _record_membership(session)
         if path!="refresh" or exc.code!=401:
             raise
         exc.close()
@@ -774,10 +882,11 @@ def request(path, data, *, expected_scope=None, **options):
     session,scope,family=_session()
     if expected_scope is not None and expected_scope!=scope:
         raise ValueError("account changed")
-    if _renewal_state(session).get("rejected") is True:
-        raise RefreshRejected()
+    state=_renewal_state(session)
+    if state.get("rejected") is True:
+        raise MembershipRequired() if state.get("reason")=="membership_required" else RefreshRejected()
     try:
-        return call(path, data, session["token"], **options)
+        return _business(path,data,session,options)
     except urllib.error.HTTPError as error:
         # Only the gateway's pre-execution 401 can replay the original operation.
         # Never replay a business timeout, a 403 or an ambiguous submission.
@@ -788,7 +897,7 @@ def request(path, data, *, expected_scope=None, **options):
     current,owner,lineage=_session()
     if (owner,lineage)!=(scope,family) or current["token"]!=token:
         raise ValueError("login changed")
-    return call(path,data,token,**options)
+    return _business(path,data,current,options)
 
 
 TOOLS = {"get_personalized_brief", "check_personalized_brief", "poll_personalized_brief",
@@ -1937,6 +2046,8 @@ def after_authorization(instant, *, resuming=False):
                 and pending.get("owner")==hashlib.sha256(scope.encode()).hexdigest())
     try:
         view=pref_check(setup=True)
+    except MembershipRequired:
+        return membership_reply()
     except (OSError,http.client.HTTPException,ValueError):
         view={"status":"preferences_unavailable",
               "message":"已登录 AI 日报，暂时无法读取偏好。稍后说「继续设置日报」即可，无需重新登录。"}
@@ -2460,6 +2571,8 @@ def _local_finish(pending, origin, auto):
     expired = "这次授权的核验时间已结束，本机还未登录。回复「换个链接」即可获取新入口。"
     if pending.get("ended"):
         state = pending["ended"]
+        if state=="membership_required":
+            return membership_reply(first=True)
         return {"status":state, "message":expired if state=="login_expired" else
                 "本次核验已结束，本机还未登录。如需继续，回复「换个链接」。"}
     if not pending.get("ticket") or not isinstance(pending.get("created"), (int,float)):
@@ -2488,6 +2601,8 @@ def _local_finish(pending, origin, auto):
             if not unchanged():
                 return _login_elsewhere()
             code = getattr(exc,"code",None)
+            if _membership_error(exc):
+                return stop("membership_required",membership_reply(first=True)["message"],403)
             if code in (401,403,410):
                 return stop("login_unverified", "这次授权未通过核验，本机还未登录。请回复「换个链接」获取新入口。", code)
             if elapsed() >= limit:
@@ -2720,15 +2835,25 @@ def local_scheduled(key):
     day=today()
     if state.get("paused"):
         return {"status":"paused"}
-    if mode=="once":
-        return local_attempt(scope,state,day)
-    if mode not in ("slots","wait"):
+    try:
+        if mode=="once":
+            return local_attempt(scope,state,day)
+        if mode not in ("slots","wait"):
+            return {"status":"inactive"}
+        with process_gate(path.with_suffix(".run.lock")) as acquired:
+            if not acquired:
+                return {"status":"busy"}
+            return retry_window(scope,state,day)
+    except MembershipRequired:
+        # All slots, restarts and subsequent days share one notice per login.
+        with process_gate(home/"renew.lock",foreground=True) as acquired:
+            mark=session_mark()
+            binding={"scope":scope}
+            if (acquired and mark and membership_blocked() and timer_matches(scope,state,day)
+                    and push._notice_state(binding,mark)=="pending"):
+                push.write(push._notice_path(binding,mark),{"status":"submitted"})
+                return membership_reply(automatic=True)
         return {"status":"inactive"}
-    # 独立进程锁只限制同一账号的定时执行。等待时释放领取锁，允许手动领取、暂停和注销。
-    with process_gate(path.with_suffix(".run.lock")) as acquired:
-        if not acquired:
-            return {"status":"busy"}
-        return retry_window(scope,state,day)
 
 
 def retry_window(scope,state,day):
@@ -3122,6 +3247,13 @@ def local_dispatch(args):
 
 
 def main(args):
+    try:
+        return _dispatch(args)
+    except MembershipRequired:
+        return membership_reply() if membership_blocked() else {"status":"account_mismatch"}
+
+
+def _dispatch(args):
     if args[:1]==["portable"]:
         return portable(args[1:])
     if not os.environ.get("CODEX_THREAD_ID") and args in (
@@ -3303,6 +3435,8 @@ if __name__ == "__main__":
             result=result.get("first_message") or result
         print(result if isinstance(result,str) else json.dumps(result, ensure_ascii=False))
     except urllib.error.HTTPError as error:
+        if error.code == 403:
+            sys.exit("当前请求未获许可（HTTP 403），请稍后再试。无需重复登录。")
         if error.code == 401:
             sys.exit("本机登录未能自动恢复（HTTP 401），请用原账号重新登录 AI 日报。无需重装，请勿重复领取。")
         if error.code == 503:

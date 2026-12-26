@@ -14,10 +14,11 @@ import time
 import uuid
 
 import member
+import urllib.error
 import weekly
 
-VERSION = "push3-fix24"
-RELEASE = "V1.0.0.019"
+VERSION = "push3-fix25"
+RELEASE = "V1.0.0.020"
 VERIFY_SECONDS = 420
 label = "com.ai-dailypaper.member-push"
 config = member.home / "push.json"
@@ -556,6 +557,8 @@ def version_info(previous=None):
 
 
 def login_message():
+    if member.membership_blocked():
+        return member.membership_reply(automatic=True)["message"]
     return "AI 日报暂时无法自动续期。请在这个对话里回复「帮我用原账号重新登录 AI 日报」。无需重装。"
 
 
@@ -594,13 +597,14 @@ def _send_login_notice(binding, runtime, mark):
         return
     path = _notice_path(binding, mark)
     submitted = False
+    message=login_message()
     def reserve():
         nonlocal submitted
         # 等到宿主确实可提交才占位。与重新登录、登出互斥，但不持锁等待宿主回执。
         if not desktop():
             return False
         with member.process_gate(member.home / "renew.lock") as acquired:
-            if not acquired or not _notice_allowed(binding, mark):
+            if not acquired or not _notice_allowed(binding, mark) or message!=login_message():
                 return False
             write(path, {"status":"submitted"})
             submitted = True
@@ -610,7 +614,7 @@ def _send_login_notice(binding, runtime, mark):
     try:
         # 使用原绑定的账号和对话，macOS 自检只允许替换可执行文件。
         target = dict(binding, cli=runtime["cli"])
-        outcome = conversation(target, login_message(), reserve, login_notice=True)
+        outcome = conversation(target, message, reserve, login_notice=True)
     finally:
         if submitted:
             write(path, {"status":"confirmed" if outcome == "confirmed" else "unknown"})
@@ -628,6 +632,8 @@ def status():
     if blocked:
         info.update(status="login_required", login_notice=_notice_state(binding, member.session_mark()),
                     recovery=False, message="AI 日报暂时无法自动续期，请用原账号重新登录 AI 日报。无需重装。")
+    if blocked and member.membership_blocked():
+        info.update(member.membership_reply(automatic=True))
     if not binding or binding.get("generation") != state.get("generation"):
         return info
     if mac:
@@ -657,6 +663,8 @@ def status():
         info["in_flight"] = bool(state.get("in_flight")) if current else state.get("delivery") in ("downloaded","submitted")
     if mode == "delivery_uncertain":
         info["message"] = "今天的日报已提交，但还不能确认是否展示。请先查看原对话，避免重复发送。"
+    if blocked and info["status"]=="membership_required":
+        mode="membership_required"
     return {**info, "status":mode, "thread":binding["thread"], "mode":"instant",
             "receiver_version":state.get("version"), "receiver_release":state.get("release"),
             "recovery":mode == "active", "delivery":state.get("delivery")}
@@ -866,6 +874,9 @@ def send_selection(binding,valid):
             return send_daily(binding,message,reserve)
     except member.RefreshRejected:
         raise
+    except urllib.error.HTTPError as exc:
+        if exc.code==403:
+            raise
     except (OSError,ValueError,TypeError,KeyError,AttributeError,OverflowError,
             member.http.client.HTTPException,subprocess.SubprocessError):
         return
@@ -951,6 +962,12 @@ def run():
             return False
         return True
 
+    # A plain 403 is not a revoked membership. Only throttle this receiver,
+    # not manual requests, temporary outages, the user's settings or other accounts.
+    forbidden_delays=(60,300,900,1800)
+    denied_count=0
+    denied_until=0
+    denied_mark=None
     waiting_login = False
     next_notice = 0
     next_retry = next_selection = 0
@@ -977,6 +994,12 @@ def run():
                 next_notice = next_retry = next_selection = 0
                 if mac:
                     state["cli_status"] = "unchecked"
+            if denied_count:
+                if member.session_mark()!=denied_mark:
+                    denied_count=0
+                elif (remaining:=denied_until-time.monotonic())>0:
+                    time.sleep(min(remaining,10))
+                    continue
             if time.monotonic() >= next_retry:
                 member.reconcile(owner)
                 next_retry = time.monotonic() + 60
@@ -1008,6 +1031,8 @@ def run():
             if member.refresh_blocked() or not valid():
                 continue
             day = member.today()
+            if not event.get("signal") and not event.get("selection_ready"):
+                denied_count=0
             # The first issue can predate today. An optional wakeup never competes
             # with today's signal and cannot mark today's issue as collected.
             if (not event.get("signal") and event.get("selection_ready") is True
@@ -1100,8 +1125,9 @@ def run():
                 cancel(proof)
                 if not mac and not member.received(owner, day):
                     delivery("canceled")
+            denied_count=0
         except member.RefreshRejected:
-            # refresh 的明确 401 已由会员端持久标记。不能再撤单、改写已展示的回执或轮询网关。
+            # 资格失效或 refresh 的明确 401 已由会员端持久标记。不能再撤单、改写已展示的回执或轮询网关。
             state.update(status="login_required", error=False, connected=False)
             continue
         except (OSError, ValueError, KeyError, subprocess.SubprocessError, member.http.client.HTTPException) as exc:
@@ -1135,6 +1161,12 @@ def run():
                 state.update(error=True, connected=False)
             if mac:
                 state["in_flight"] = False
+            if isinstance(exc,urllib.error.HTTPError) and exc.code==403:
+                denied_mark=member.session_mark()
+                denied_until=time.monotonic()+forbidden_delays[min(denied_count,len(forbidden_delays)-1)]
+                denied_count=min(denied_count+1,len(forbidden_delays))
+                exc.close()
+                continue
             time.sleep(20 + os.urandom(1)[0] % 6)
         finally:
             state["in_flight"] = False
