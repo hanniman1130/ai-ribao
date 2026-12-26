@@ -22,7 +22,7 @@
 
 ## 开始安装
 
-请确认你的 AI 助手能在本机安装 Skill、运行 **Python 3.11+** 并联网。只需安装本仓库的 [ai-ribao](./ai-ribao/)，无需另装知识星球官方 Skill。
+请确认你的 AI 助手能在本机安装 Skill、运行 **Python 3.11+** 并联网（如果没有安装 Python 3.11，就先**让你的AI助手去安装 Python 3.11**）。只需安装本仓库的 [ai-ribao](./ai-ribao/)，无需另装知识星球官方 Skill。
 
 ### 1. 把下面两行一起发给 AI 助手
 
