@@ -107,9 +107,9 @@ def call(path, data=None, token=None, connected=None, timeout=195):
     headers = {"Content-Type": "application/json"}
     if path in ("refresh","logout") and _RENEWAL_ID.get():
         headers["X-AI-Ribao-Renewal-Id"]=_RENEWAL_ID.get()
-        headers["X-AI-Ribao-Release"]="V1.0.0.021"
+        headers["X-AI-Ribao-Release"]="V1.0.0.022"
     if path in ("mcp","receipt","online","highlights","automatic/reserve"):
-        headers["X-AI-Ribao-Release"]="V1.0.0.021"
+        headers["X-AI-Ribao-Release"]="V1.0.0.022"
         headers["X-AI-Ribao-Capabilities"]=CAPABILITIES
         if path=="mcp":
             headers["X-AI-Ribao-Host"]=_HOST.get()
@@ -498,7 +498,7 @@ def checked_release():
         if not all((base/n).is_file() for n in ("SKILL.md","member.py","push.py","weekly.py","让我的AI助手整理偏好.md")):
             return False
         skill=(base/"SKILL.md").read_text(encoding="utf-8")
-        return (push.RELEASE=="V1.0.0.021" and push.VERSION=="push3-fix26"
+        return (push.RELEASE=="V1.0.0.022" and push.VERSION=="push3-fix27"
                 and Path(push.__file__).resolve()==base/"push.py"
                 and f"版本 {push.RELEASE}（{push.VERSION}）" in skill
                 and INSTALL_GUIDE in skill and RECEIVE_NOTE in skill
@@ -3348,6 +3348,11 @@ def local_dispatch(args):
         result=tool(args[0],data)
     if not still_current(scope):
         return {"status":"account_mismatch"}
+    # Only an explicit internal show needs the revision for first save/skip.
+    # Login, welcome and user-facing reads still use the rendered text.
+    if (args==["brief_preferences"] and data=={"request":{"action":"show"}}
+            and isinstance(result,dict) and result.get("status")=="preferences_required"):
+        return {key:result[key] for key in ("status","revision") if key in result}
     first=isinstance(result,dict) and bool(result.get("first_message"))
     manual=(args==["get_personalized_brief"] and isinstance(result,dict)
             and result.get("status")=="ready" and not data.get("previous") and not data.get("redo")
