@@ -107,9 +107,9 @@ def call(path, data=None, token=None, connected=None, timeout=195):
     headers = {"Content-Type": "application/json"}
     if path in ("refresh","logout") and _RENEWAL_ID.get():
         headers["X-AI-Ribao-Renewal-Id"]=_RENEWAL_ID.get()
-        headers["X-AI-Ribao-Release"]="V1.0.0.020"
-    if path in ("mcp","receipt","online","highlights"):
-        headers["X-AI-Ribao-Release"]="V1.0.0.020"
+        headers["X-AI-Ribao-Release"]="V1.0.0.021"
+    if path in ("mcp","receipt","online","highlights","automatic/reserve"):
+        headers["X-AI-Ribao-Release"]="V1.0.0.021"
         headers["X-AI-Ribao-Capabilities"]=CAPABILITIES
         if path=="mcp":
             headers["X-AI-Ribao-Host"]=_HOST.get()
@@ -498,7 +498,7 @@ def checked_release():
         if not all((base/n).is_file() for n in ("SKILL.md","member.py","push.py","weekly.py","让我的AI助手整理偏好.md")):
             return False
         skill=(base/"SKILL.md").read_text(encoding="utf-8")
-        return (push.RELEASE=="V1.0.0.020" and push.VERSION=="push3-fix25"
+        return (push.RELEASE=="V1.0.0.021" and push.VERSION=="push3-fix26"
                 and Path(push.__file__).resolve()==base/"push.py"
                 and f"版本 {push.RELEASE}（{push.VERSION}）" in skill
                 and INSTALL_GUIDE in skill and RECEIVE_NOTE in skill
@@ -915,16 +915,78 @@ def rpc(name, arguments):
     return result["structuredContent"]
 
 
+def _download_receipt(scope, proof, attach, protocol):
+    # Called under delivery_gate. An interrupted exchange keeps its request key even
+    # when the process restarts and has to acquire a different reservation.
+    payload = dict(proof, status="downloaded", attach=attach)
+    if protocol is None:
+        return request("receipt", payload)
+    if protocol != "attempt-v1":
+        raise ValueError("unsupported receipt protocol")
+    import push
+    parent = receipt_path(scope, proof["date"]).parent
+    parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fingerprint = hashlib.sha256(json.dumps(proof, sort_keys=True).encode()).hexdigest()
+    path = parent / ("request-" + fingerprint + ".json")
+    if path.exists():
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        request_id = saved.get("download_request_id") if isinstance(saved,dict) else None
+        if not isinstance(request_id,str) or not re.fullmatch("[0-9a-f]{32}", request_id):
+            raise ValueError("invalid request key")
+    else:
+        request_id = secrets.token_hex(16)
+        push.write(path, {"download_request_id":request_id})
+    ack = request("receipt", dict(payload, download_request_id=request_id), expected_scope=scope)
+    if not isinstance(ack,dict) or ack.get("download_request_id") != request_id or not still_current(scope):
+        raise ValueError("download not verified")
+    if ack.get("ok") is not True or ack.get("pending") or ack.get("replay"):
+        if ack.get("status") in ("stale","invalid","blocked","canceled","expired"):
+            path.unlink(missing_ok=True)
+        return {"ok":False, "status":"blocked"}
+    ident = ack.get("attempt_id")
+    if (ack.get("status")!="downloaded" or not isinstance(ident,str)
+            or not re.fullmatch(r"[a-zA-Z0-9_-]{1,96}",ident)):
+        raise ValueError("attempt not verified")
+    proof["attempt_id"] = ident
+    path.unlink(missing_ok=True)
+    return ack
+
+
+def submit_granted(scope, proof):
+    # Only a new submission can authorize display. A copied OK is not a grant.
+    if not still_current(scope) or proof["date"] != today() or received(scope,proof["date"]):
+        return False
+    strict = "attempt_id" in proof
+    options = {"expected_scope":scope} if strict else {}
+    ack = request("receipt", dict(proof,status="submitted"), **options)
+    if (not isinstance(ack,dict) or ack.get("ok") is not True
+            or ack.get("pending") or ack.get("replay")
+            or ack.get("status",None if strict else "submitted")!="submitted"
+            or ack.get("display_granted",not strict) is not True):
+        return False
+    return (not strict or ack.get("attempt_id")==proof["attempt_id"]) and still_current(scope)
+
+
 def retry_receipt(scope, path):
     try:
         if account_scope() != scope:
-            return
+            return False
         proof = json.loads(path.read_text(encoding="utf-8"))
-        ack = request("receipt", proof)
-        if (ack.get("ok") and ack.get("status") == "confirmed") or ack.get("status") in ("invalid", "blocked"):
+        if not isinstance(proof,dict):
+            return False
+        strict = "attempt_id" in proof
+        if proof.get("status") not in (("confirmed","unknown","canceled") if strict else ("confirmed",)):
+            return False
+        options = {"expected_scope":scope,"timeout":5} if strict else {}
+        ack = request("receipt", proof, **options)
+        if not isinstance(ack,dict) or (strict and ack.get("attempt_id")!=proof["attempt_id"]):
+            return False
+        done = ack.get("ok") is True and not ack.get("pending") and ack.get("status")==proof["status"]
+        if done or ack.get("status") in ("invalid","blocked","stale","expired"):
             path.unlink(missing_ok=True)
+        return done
     except (OSError, ValueError, http.client.HTTPException):
-        pass
+        return False
 
 
 def pending_dir(scope):
@@ -936,16 +998,29 @@ def reconcile(scope):
         retry_receipt(scope, path)
 
 
-def confirm(scope, proof):
-    # 断网只补传该账号的回执。正文和会话内容不进入队列。
+def finish_attempt(scope, proof, status, reason=None):
+    # Only the terminal receipt is retried. Never enqueue messages, submissions or free text.
+    import push
+    payload = dict(proof,status=status)
+    if status=="canceled" and "attempt_id" in proof:
+        if reason not in ("day_changed","already_received","desktop_offline","before_submit",
+                          "submit_refused","submit_interrupted","receiver_error","timer_inactive"):
+            raise ValueError("cancel reason")
+        payload["cancel_reason"]=reason
+    if status!="confirmed" and "attempt_id" not in proof:
+        return request("receipt",payload).get("ok") is True
     folder = pending_dir(scope)
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    tmp = folder / secrets.token_hex(16)
-    path = folder / (proof["receipt_id"] + ".json")
-    tmp.write_text(json.dumps({**proof, "status":"confirmed"}), encoding="utf-8")
-    tmp.replace(path)
-    record(scope, proof["date"], "confirmed")
-    retry_receipt(scope, path)
+    suffix = "-" + hashlib.sha256(proof["attempt_id"].encode()).hexdigest() if "attempt_id" in proof else ""
+    path = folder / (proof["receipt_id"] + suffix + ".json")
+    push.write(path,payload)
+    if status=="confirmed":
+        record(scope,proof["date"],"confirmed")
+    return retry_receipt(scope,path)
+
+
+def confirm(scope, proof):
+    finish_attempt(scope,proof,"confirmed")
 
 
 def _fenced_lines(lines):
@@ -1093,7 +1168,8 @@ def _selection_file(scope, ident, text):
         folder.mkdir(mode=0o700,exist_ok=True)
         if folder.is_symlink() or folder.resolve()!=folder or not still_current(scope):
             raise ValueError("unsafe directory")
-    target=folder/(SELECTION_TITLE+".md")
+    # Keep existing .020 reading copies and personal annotations untouched.
+    target=folder/(SELECTION_TITLE+"（编号版）.md")
     data=text.encode("utf-8")
     if not target.exists():
         tmp=folder/("."+secrets.token_hex(16))
@@ -1141,9 +1217,17 @@ def selection_text(gift,scope):
             raise ValueError("item")
         seen.add(text.strip())
         # Only the validated issue URL is a live link. Editorial text is data.
-        safe=re.sub(r"([\\\[\]*_<>!&\x60~|])",r"\\\1",text)
+        escape=lambda part:re.sub(r"([\\\[\]*_<>!&\x60~|])",r"\\\1",part)
+        safe=escape(text)
+        # Old originals are one opaque string. Never infer a split from punctuation.
+        # Only an exact, verified decomposition of that same text can affect layout.
+        fact,reason=item.get("fact"),item.get("reason")
+        if (item.get("kind")=="action" and isinstance(fact,str) and fact.strip()
+                and isinstance(reason,str) and reason.strip() and text==fact+" "+reason
+                and "对你的价值可能在" not in reason):
+            safe=escape(fact)+"  \n**对你的价值可能在：** "+escape(reason)
         label=(f"{stamp.year}年" if stamp.year!=anchor.year else "")+f"{stamp.month}月{stamp.day}日AI日报"
-        lines.append(f"- {safe}（来自[{label}]({url})）")
+        lines.append(f"**{len(lines)+1}、** {safe}（来自[{label}]({url})）")
     if len(set(topics.values()))!=len(topics):
         raise ValueError("topic mismatch")
     if len(lines)>3:
@@ -1217,15 +1301,22 @@ def deliver(report, args, confirm_later=False, *, initial_scope=None, timer_scop
         state=recovery[1] if recovery else push.read(timer_path(scope))
         if isinstance(state,dict) and state.get("retry_mode") in ("slots","wait"):
             timer=state
+    protocol = None
     if recovery:
         lease=recovery[0]
+        protocol=recovery[3]
     elif args.get("automatic"):
         reservation = request("automatic/reserve", status)
         if reservation.get("status") == "already_claimed":
             return {"status": "already_received", "date": day}
         if reservation.get("status") != "reserved":
             raise ValueError("自动领取未就绪")
+        if reservation.get("pending") or reservation.get("replay"):
+            return {"status":"delivery_uncertain"}
         lease = reservation["lease"]
+        if not isinstance(lease,str) or not lease.strip():
+            raise ValueError("empty reservation")
+        protocol = reservation.get("attempt_protocol")
     try:
         body = request("text", {"date": day})
         if (not isinstance(body, str) or not body.startswith(f"【AI日报_{day.replace('-', '')}】")
@@ -1239,18 +1330,24 @@ def deliver(report, args, confirm_later=False, *, initial_scope=None, timer_scop
             if still_current(scope):
                 request("automatic/release",dict(status,lease=lease))
             return {"status":"inactive"}
-        stage = "downloaded" if lease else "collected"
-        ack = request("receipt", {**proof, "status": stage, "attach": attach})
+        if lease:
+            ack = _download_receipt(scope,proof,attach,protocol)
+        else:
+            ack = request("receipt", {**proof, "status":"collected", "attach":attach})
         if recovery and (not still_current(scope) or not isinstance(ack,dict) or ack.get("ok") is not True
                          or ack.get("status")!="downloaded" or ack.get("pending") or ack.get("replay")):
             if still_current(scope):
                 request("automatic/release",dict(status,lease=lease))
             return {"status":"delivery_uncertain"}
-        if not ack.get("ok") or account_scope() != scope:
+        if not still_current(scope):
+            return {"status":"account_mismatch"}
+        if not isinstance(ack,dict) or ack.get("ok") is not True:
             if lease:
                 request("automatic/release", dict(status, lease=lease))
+            if not isinstance(ack,dict):
+                return {"status":"delivery_uncertain"}
             return {"status": "invalid" if ack.get("status") == "invalid" else "blocked", "date": day}
-        if timer_scope is not None and lease and (ack.get("replay") or ack.get("pending")):
+        if lease and (ack.get("replay") or ack.get("pending")):
             request("automatic/release",dict(status,lease=lease))
             return {"status":"delivering" if ack.get("pending") else "already_received","date":day}
         if ack.get("pending"):
@@ -1286,13 +1383,13 @@ def deliver(report, args, confirm_later=False, *, initial_scope=None, timer_scop
             push.write(marker,checkpoint)
         if lease:
             completion=request("automatic/complete", dict(status, lease=lease))
-            if recovery and (not isinstance(completion,dict) or completion.get("ok") is not True
+            if (recovery or protocol) and (not isinstance(completion,dict) or completion.get("ok") is not True
                              or completion.get("pending") or completion.get("replay")):
                 return {"status":"delivery_uncertain"}
             if not completion.get("ok"):
                 raise ValueError("送达未确认")
     except Exception:
-        if lease and (timer is None or still_current(scope)):
+        if lease and still_current(scope) and not refresh_blocked():
             try:
                 request("automatic/release", dict(status, lease=lease))
             except (OSError, ValueError):
@@ -1334,16 +1431,31 @@ def deliver(report, args, confirm_later=False, *, initial_scope=None, timer_scop
         elif account_scope() == scope:
             record(scope, day, "downloaded")
         if confirm_later:
+            report.pop("_attempt_id",None)
+            if "attempt_id" in proof:
+                report["_attempt_id"]=proof["attempt_id"]
             return report
-        sub = request("receipt", {**proof, "status": "submitted"})
-        if timer and (not isinstance(sub,dict) or sub.get("ok") is not True or sub.get("pending")
-                      or sub.get("replay") or sub.get("status",None if recovery else "submitted")!="submitted"
+        if "attempt_id" in proof:
+            try:
+                granted=submit_granted(scope,proof)
+            except (OSError, ValueError, http.client.HTTPException):
+                if still_current(scope) and not refresh_blocked():
+                    finish_attempt(scope,proof,"canceled","submit_interrupted")
+                raise
+            if not granted:
+                return {"status":"delivery_uncertain"}
+            sub = {"ok":True,"status":"submitted"}
+        else:
+            sub = request("receipt", {**proof, "status": "submitted"})
+        if (not isinstance(sub,dict) or sub.get("pending") or sub.get("replay")
+                or sub.get("display_granted",True) is not True or sub.get("status","submitted")!="submitted"):
+            return {"status":"delivery_uncertain"}
+        if timer and ((recovery and sub.get("status")!="submitted")
                       or not _timer_current(scope,timer,day) or push.read(marker)!=checkpoint):
             return {"status":"delivery_uncertain"}
-        if not sub.get("ok"):
-            return {"status": sub.get("status", "blocked"), "date": day}
-        if account_scope() == scope:
-            record(scope, day, "submitted")
+        if sub.get("ok") is not True or not still_current(scope) or received(scope,day) or day!=today():
+            return {"status":"delivery_uncertain"}
+        record(scope, day, "submitted")
     elif account_scope() == scope:
         record(scope, day, "collected")
     # 宿主拿到输出后才有可能展示。无可核对的会话时只记领取或提交。
@@ -1357,7 +1469,7 @@ def deliver(report, args, confirm_later=False, *, initial_scope=None, timer_scop
 # .016. Classify only the user's current statement in the host. Keep the
 # pending input in that conversation, never write it to the member directory.
 _HOST = ContextVar("host",default="codex")
-CAPABILITIES = "welcome-v1,highlights-v1,feedback-v3,prompt-retry-v1,counts-v1,swap-check-v1"
+CAPABILITIES = "welcome-v1,highlights-v1,feedback-v3,prompt-retry-v1,counts-v1,swap-check-v1,attempt-v1,highlights-layout-v2"
 _SWAP_HINT=ContextVar("swap_hint",default=None)
 FB_QUESTION = ("你愿意让我把你这次和以后对日报的反馈，包括换条原因和阅读取舍，结合当时的推荐内容，"
                "去掉身份信息后整理给团长，帮助改进个性化推荐吗？随时可以说「关闭产品反馈记录」。")
@@ -2204,6 +2316,13 @@ def background_delivery(fn, *args):
         day=today()
         if received(scope,day):
             return {"status":"already_received","date":day}
+        import push
+        latest = push.read(receipt_path(scope,day))
+        if isinstance(latest,dict) and latest.get("day")==day:
+            if latest.get("status")=="submitted":
+                return {"status":"already_received","date":day}
+            if latest.get("status")=="unknown":
+                return {"status":"delivery_uncertain","date":day}
         if first_state(scope).get("defer_day")==day:
             return {"status":"setup_pending"}
         return fn(*args)
@@ -2980,7 +3099,7 @@ def _resume_timer(scope,state,day,saved,eligible):
                 or _timer_digest(report)!=saved["fingerprint"] or not current() or not eligible()):
             return uncertain
         handed_off=True
-        return deliver(report,args,timer_scope=scope,recovery=(lease,state,current))
+        return deliver(report,args,timer_scope=scope,recovery=(lease,state,current,reservation.get("attempt_protocol")))
     finally:
         if not handed_off and still_current(scope):
             try:
@@ -2998,6 +3117,15 @@ def local_attempt(scope,state,day):
         return (clock>=state["time"] and timer_eligible(scope,running=True)
                 and timer_matches(scope,state,day))
     def run():
+        if not timer_matches(scope,state,day):
+            return {"status":"inactive"}
+        # Portable commands bypass the Codex dispatcher. Drain a bounded number of
+        # attempt-specific receipts only in an active slot, never at install or login.
+        for pending in list(pending_dir(scope).glob("*-*.json"))[:2]:
+            if not timer_matches(scope,state,day):
+                return {"status":"inactive"}
+            if re.fullmatch(r"[a-f0-9-]{36}-[a-f0-9]{64}",pending.stem):
+                retry_receipt(scope,pending)
         if not timer_matches(scope,state,day):
             return {"status":"inactive"}
         receipt=push.read(receipt_path(scope,day))

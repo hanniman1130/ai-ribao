@@ -17,8 +17,8 @@ import member
 import urllib.error
 import weekly
 
-VERSION = "push3-fix25"
-RELEASE = "V1.0.0.020"
+VERSION = "push3-fix26"
+RELEASE = "V1.0.0.021"
 VERIFY_SECONDS = 420
 label = "com.ai-dailypaper.member-push"
 config = member.home / "push.json"
@@ -905,15 +905,15 @@ def run():
         if mac:
             state.update(delivery_date=day, delivery_at=time.time())
 
-    def cancel(proof):
+    def cancel(proof,reason):
         if not valid() or member.refresh_blocked():
             return
         try:
-            ack = member.request("receipt", {**proof, "status": "canceled"})
+            ack = member.finish_attempt(owner,proof,"canceled",reason)
         except (OSError, ValueError, member.http.client.HTTPException):
             ack = None
         if mac and not member.received(owner, day):
-            if isinstance(ack,dict) and ack.get("ok"):
+            if ack is True:
                 delivery("canceled")
             else:
                 delivery("cancel_pending")
@@ -1073,10 +1073,12 @@ def run():
                 time.sleep(30)
                 continue
             proof = {"date": report["date"], "profile_version": report["profile_version"], "receipt_id": report["receipt_id"]}
+            if "_attempt_id" in report:
+                proof["attempt_id"]=report["_attempt_id"]
             if mac and not valid():
                 return
             if not valid() or day != member.today() or member.received(owner, day):
-                cancel(proof)
+                cancel(proof,"day_changed" if day!=member.today() else "already_received")
                 continue
             delivery("downloaded")
             outcome = "canceled"
@@ -1087,8 +1089,9 @@ def run():
                     if not valid() or member.refresh_blocked() or day != member.today() or member.received(owner, day):
                         return False
                     stage = "submit_receipt"
-                    ack = member.request("receipt", {**proof, "status": "submitted"})
-                    if not ack.get("ok"):
+                    if did_submit or not member.submit_granted(owner,proof):
+                        # A denied or replayed submission cannot authorize cancellation of a newer turn.
+                        stage = "submit_refused"
                         return False
                     if (not valid() or member.refresh_blocked() or day != member.today() or member.received(owner,day)):
                         return False
@@ -1099,7 +1102,7 @@ def run():
                     return True
                 stage = "before_submit"
                 outcome = send_daily(runtime, message, before_submit)
-                if outcome != "busy":
+                if outcome != "busy" or did_submit:
                     break
                 time.sleep(5)
             if not valid():
@@ -1113,16 +1116,23 @@ def run():
                 else:
                     if mac:
                         state["last_failure"] = failure_info("display", ReceiverError("unconfirmed"))
-                    if not mac or not member.received(owner, day):
+                    if not member.received(owner, day):
                         member.record(owner, day, final)
                     try:
-                        member.request("receipt", {**proof, "status": final})
+                        member.finish_attempt(owner,proof,final)
                     except (OSError, ValueError, member.http.client.HTTPException):
                         pass
             else:
-                if mac and stage=="submit_receipt":
-                    state["last_failure"] = failure_info(stage, ReceiverError("refused"))
-                cancel(proof)
+                if stage=="submit_refused":
+                    if mac:
+                        state["last_failure"] = failure_info("submit_receipt", ReceiverError("refused"))
+                    delivery("unconfirmed")
+                    time.sleep(4)
+                    continue
+                cause = ("day_changed" if day!=member.today() else
+                         "already_received" if member.received(owner,day) else
+                         "desktop_offline" if not desktop() else "before_submit")
+                cancel(proof,cause)
                 if not mac and not member.received(owner, day):
                     delivery("canceled")
             denied_count=0
@@ -1141,20 +1151,20 @@ def run():
                     if not isinstance(exc, ReceiverError):
                         exc = ReceiverError("connection_lost")
                 state.update(last_failure=failure_info(stage, exc))
-                if stage == "confirmation":
-                    # A matched final reply stays confirmed even when the ACK outbox is unavailable.
-                    time.sleep(20)
-                    continue
+            if stage=="confirmation":
+                # The host already matched the final message. Do not downgrade it on a local IO error.
+                time.sleep(20)
+                continue
             if did_submit and proof:
                 try:
-                    member.request("receipt", {**proof, "status": "unknown"})
+                    member.finish_attempt(owner,proof,"unknown")
                 except (OSError, ValueError, member.http.client.HTTPException):
                     pass
-                if not mac or not member.received(owner, day):
-                    member.record(owner, day if mac else member.today(), "unknown")
+                if not member.received(owner, day):
+                    member.record(owner, day, "unknown")
                 delivery("unknown")
             elif proof:
-                cancel(proof)
+                cancel(proof,"submit_interrupted" if stage=="submit_receipt" else "receiver_error")
             if not mac:
                 state.update(error=True, connected=False, delivery="unknown")
             elif stage not in ("before_submit","display"):
