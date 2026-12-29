@@ -17,8 +17,8 @@ import member
 import urllib.error
 import weekly
 
-VERSION = "push3-fix27"
-RELEASE = "V1.0.0.022"
+VERSION = "push3-fix30"
+RELEASE = "V1.0.0.025"
 VERIFY_SECONDS = 420
 label = "com.ai-dailypaper.member-push"
 config = member.home / "push.json"
@@ -151,8 +151,230 @@ def transient_interruption(turn):
     return turn.get("status") == "interrupted" and turn.get("completedAt") is None
 
 
+
+# Never retry delivery to resolve missing host evidence. Bind the read-only probe
+# to one local binding generation, an exact turn (or queue client ID) and digest.
+_RECHECK_DELAYS = (8, 20, 60, 120, 240, 360)
+_RECHECK_TTL = 15 * 60
+_CHECK_ERRORS = (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError,
+                 RecursionError, subprocess.SubprocessError, member.http.client.HTTPException)
+
+
+def _mark(value):
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def _binding_mark(binding):
+    return _mark(json.dumps([binding[k] for k in ("scope","generation","thread")]))
+
+
+def _check_dir(scope):
+    return member.home / "delivery-checks" / _mark(scope)
+
+
+def _check_key(data):
+    return _mark(json.dumps(data, sort_keys=True, separators=(",",":")))
+
+
+class Observation:
+    """Only stores identifiers and hashes. No text, paths, CLI or commands from the file."""
+    def __init__(self,binding,proof=None,gift=None):
+        self.binding, self.proof, self.gift = binding, proof, gift
+        self.path = None
+        self.reason = None
+
+    def remember(self,kind,target,digest,*,mode="instant",since=None):
+        if not target or not isinstance(target,str) or not (self.proof or self.gift):
+            return
+        try:
+            owner = self.binding["scope"]
+            if not member.still_current(owner) or _binding_mark(read(config))!=_binding_mark(self.binding):
+                return
+            data = dict(binding=_binding_mark(self.binding), kind=kind, anchor=_mark(target),
+                        created=time.time(), digest=digest, proof=self.proof, gift=self.gift,
+                        mode=mode, since=since)
+            directory = _check_dir(owner)
+            if directory.is_symlink() or directory.parent.is_symlink():
+                return
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            path = directory / (_check_key(data)+".json")
+            write(path,dict(data=data, tries=0, due=data["created"]+_RECHECK_DELAYS[0]))
+            self.path = path
+        except _CHECK_ERRORS:
+            pass  # Local storage failure must not prevent the one authorized submission.
+
+    def finish(self,matched):
+        if self.gift and member.still_current(self.binding["scope"]):
+            token=member._DISPLAY_DIAGNOSTIC.set(self.reason)
+            try:
+                member.gift_ack(self.binding["scope"], self.gift, "confirmed" if matched else "unknown")
+            finally:
+                member._DISPLAY_DIAGNOSTIC.reset(token)
+        if matched and self.path:
+            try:
+                self.path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _anchor(submitted,kind,target,markdown):
+    watch=getattr(submitted,"observation",None)
+    if isinstance(watch,Observation):
+        watch.remember(kind,target,fingerprint(markdown))
+
+
+def _matching_turn(state,kind,anchor):
+    matches=[]
+    for turn in state.get("turns") or ():
+        if kind=="turn":
+            found=_mark(turn.get("id") or "")==anchor
+        else:
+            found=any(item.get("type")=="userMessage" and _mark(item.get("clientId") or "")==anchor
+                      for item in turn.get("items") or ())
+        if found:
+            matches.append(turn)
+    return matches[0] if len(matches)==1 else None
+
+
+def _probe(state,thread,data):
+    if state.get("id")!=thread:
+        return False
+    turn=_matching_turn(state,data["kind"],data["anchor"])
+    if not turn:
+        return False
+    if data["mode"]=="instant":
+        return displayed(turn,{"digest":data["digest"]})
+    return displayed(turn,dict(proof=data["proof"],digest=data["digest"],
+                               since=data["since"],mode=data["mode"]))
+
+
+def _safe_job(data):
+    proof,gift=data["proof"],data["gift"]
+    if data["mode"] not in ("instant","manual","scheduled","selection"):
+        return False
+    if gift is not None and (not isinstance(gift,dict) or
+            gift!=member.gift_proof(gift.get("id"),gift.get("channel"),gift.get("ticket"))):
+        return False
+    if proof is None:
+        return bool(gift)
+    return (isinstance(proof,dict)
+            and not set(proof)-{"attempt_id","date","profile_version","receipt_id"}
+            and re.fullmatch(r"\d{4}-\d\d-\d\d",proof["date"])
+            and re.fullmatch(r"[a-f0-9-]{36}",proof["receipt_id"])
+            and type(proof["profile_version"]) in (str,int)
+            and re.fullmatch(r"[A-Za-z0-9_-]{1,96}",proof.get("attempt_id","legacy")))
+
+
+def _same_pending(owner,proof):
+    if not proof or proof["date"]!=member.today():
+        return False
+    row=read(member.receipt_path(owner,proof["date"]))
+    return (isinstance(row,dict) and row.get("status") in ("submitted","unknown")
+            and row.get("day")==proof["date"] and row.get("delivery_mark")==member.delivery_mark(proof))
+
+
+def recheck_one(binding):
+    # Synchronous, at most one short read of a known original per receiver pass.
+    owner=binding["scope"]
+    directory=_check_dir(owner)
+    if not directory.is_dir() or directory.is_symlink() or directory.parent.is_symlink():
+        return
+    try:
+        if (directory/"check.lock").is_symlink():
+            return
+        with member.process_gate(directory/"check.lock") as acquired:
+            if not acquired:
+                return
+            for path in sorted(directory.glob("*.json")):
+                if _binding_mark(read(config))!=_binding_mark(binding):
+                    return
+                try:
+                    if path.is_symlink():
+                        continue
+                    if not path.is_file() or path.stat().st_size>8192:
+                        continue
+                    job=read(path)
+                    data=job["data"]
+                    now=time.time()
+                    tries=job["tries"]
+                    if (path.stem!=_check_key(data) or data["binding"]!=_binding_mark(binding)
+                            or data["kind"] not in ("turn","queue")
+                            or not 0<=now-data["created"]<_RECHECK_TTL
+                            or type(tries)!=int or not 0<=tries<len(_RECHECK_DELAYS)):
+                        if _binding_mark(read(config))==_binding_mark(binding):
+                            path.unlink(missing_ok=True)
+                        continue
+                    if now<job["due"]:
+                        continue
+                    proof,gift=data["proof"],data["gift"]
+                    if not _safe_job(data):
+                        path.unlink(missing_ok=True)
+                        continue
+                    def valid():
+                        return (member.still_current(owner) and not member.refresh_blocked()
+                                and _binding_mark(read(config))==data["binding"]
+                                and 0<=time.time()-data["created"]<_RECHECK_TTL)
+                    def pending():
+                        return data["mode"] in ("instant","scheduled") and _same_pending(owner,proof)
+                    if not valid():
+                        return
+                    # A manual recovery supersedes the original daily attempt.
+                    if not (gift or pending()):
+                        path.unlink(missing_ok=True)
+                        continue
+                    tries+=1
+                    due=now+(_RECHECK_DELAYS[tries] if tries<len(_RECHECK_DELAYS) else 0)
+                    write(path,dict(data=data,tries=tries,due=due))
+                    try:
+                        found=conversation(dict(binding,_probe=data),check_only=True)
+                    except _CHECK_ERRORS:
+                        return
+                    if not found or not valid():
+                        return
+                    if gift:
+                        member.gift_ack(owner,gift,"confirmed")
+                    confirmed=False
+                    if pending() and valid():
+                        member.confirm(owner,proof)
+                        confirmed=True
+                    path.unlink(missing_ok=True)
+                    return confirmed
+                except (KeyError,TypeError,AttributeError,ValueError,OverflowError,RecursionError):
+                    path.unlink(missing_ok=True)
+                    continue
+    except _CHECK_ERRORS:
+        return
+
+
+def _unknown(submitted,reason):
+    watch=getattr(submitted,"observation",None)
+    if isinstance(watch,Observation):
+        watch.reason=reason
+    return "unknown"
+
+
+def _immediate_result(current,thread,kind,key,markdown,submitted,*,initial=None):
+    # A completion notification may race the host's durable thread snapshot.
+    # Ignore other turns, never issue a second start/add, and never relax the digest.
+    anchor=_mark(key)
+    for delay in (0, .35, 1, 2):
+        if delay:
+            time.sleep(delay)
+        state=initial if not delay and initial is not None else current()
+        if state.get("id")!=thread:
+            return _unknown(submitted,"thread_changed")
+        turn=_matching_turn(state,kind,anchor)
+        if turn:
+            if final_text(turn):
+                return "confirmed" if displayed(turn,{"digest":fingerprint(markdown)}) else _unknown(submitted,"mismatch")
+            if turn.get("status") in ("failed","canceled","interrupted") and not transient_interruption(turn):
+                return _unknown(submitted,"ended")
+    return _unknown(submitted,"not_final" if turn else "not_found")
+
+
 def check_reply(current, task):
     # 仅读取绑定会话。没有宿主回合编号时锁定取件发生的那一轮，绝不追着下一轮确认。
+    empty_reads = 0
     target = task.get("turn_id")
     since = task["since"]
     deadline = time.monotonic() + VERIFY_SECONDS
@@ -166,6 +388,8 @@ def check_reply(current, task):
             for t in turns:
                 start = unix_seconds(t.get("startedAt"))
                 end = unix_seconds(t.get("completedAt"))
+                if task.get("gift") and not start:
+                    continue
                 if start and start > since:
                     continue
                 # 旧宿主可能不回传 startedAt，只能取此次请求后的首个结束事件。
@@ -179,7 +403,9 @@ def check_reply(current, task):
         if target:
             turn = next((t for t in turns if t.get("id") == target), None)
             if turn and turn.get("status") != "inProgress" and not transient_interruption(turn):
-                return displayed(turn, {**task, "turn_id": target})
+                if turn.get("status")!="completed" or final_text(turn) or empty_reads>=3:
+                    return displayed(turn, {**task, "turn_id": target})
+                empty_reads+=1
         latest_start = unix_seconds(turns[-1].get("startedAt")) if turns else None
         if not turn and latest_start and latest_start > since and turns[-1].get("id") != target:
             return False
@@ -187,10 +413,16 @@ def check_reply(current, task):
     return False
 
 
-def verify_later(scope, proof, markdown, mode="manual"):
+def verify_later(scope, proof, markdown, mode="manual", *, gift=None):
     try:
         thread = str(uuid.UUID(os.environ["CODEX_THREAD_ID"]))
         task = dict(thread=thread, scope=scope, proof=proof, mode=mode, since=time.time(), digest=fingerprint(markdown))
+        if gift:
+            task["gift"]=gift
+            binding=read(config)
+            if (isinstance(binding,dict) and binding.get("scope")==scope and binding.get("thread")==thread
+                    and binding.get("generation")):
+                task["binding"]=_binding_mark(binding)
         if os.environ.get("CODEX_TURN_ID"):
             task["turn_id"] = os.environ["CODEX_TURN_ID"]
         child = subprocess.Popen([sys.executable, "-B", str(Path(__file__).resolve()), "verify"],
@@ -205,9 +437,29 @@ def verify_later(scope, proof, markdown, mode="manual"):
 def verify(task):
     if member.account_scope() != task["scope"]:
         return
-    task["cli"] = find_cli()
-    if conversation(task, check_only=True) and member.account_scope() == task["scope"]:
-        member.confirm(task["scope"], task["proof"])
+    gift,proof=task.get("gift"),task["proof"]
+    binding=read(config)
+    if task.get("binding") and (not isinstance(binding,dict) or not {"scope","thread","generation"}<=binding.keys()
+                                or _binding_mark(binding)!=task["binding"]):
+        return
+    scoped=(isinstance(binding,dict) and binding.get("scope")==task["scope"] and binding.get("thread")==task["thread"]
+            and bool(binding.get("generation")))
+    watch=Observation(binding,proof,gift) if scoped and (gift or task["mode"]=="scheduled") else None
+    if watch and task.get("turn_id"):
+        watch.remember("turn",task["turn_id"],task["digest"],mode=task["mode"],since=task["since"])
+    try:
+        task["cli"]=find_cli()
+        matched=conversation(task, check_only=True)
+    except _CHECK_ERRORS:
+        matched=False
+    if member.account_scope()!=task["scope"] or (scoped and read(config)!=binding):
+        return
+    if matched and proof and (task["mode"]!="scheduled" or _same_pending(task["scope"],proof)):
+        member.confirm(task["scope"],proof)
+    if watch:
+        watch.finish(matched)
+    elif gift:
+        member.gift_ack(task["scope"],gift,"confirmed" if matched else "unknown")
 
 
 def delivery_result(turn, markdown, is_weekly):
@@ -262,6 +514,7 @@ def queue_delivery(rpc, current, thread, markdown, submitted, weekly_guard, rele
             return "canceled"
         if submitted is not None and submitted() is False:
             return "canceled"
+        _anchor(submitted,"queue",key,markdown)
         queued = rpc("thread/queue/add", threadId=thread, clientUserMessageId=key,
                      input=[item])["queuedSubmission"]["id"]
         release()
@@ -276,11 +529,13 @@ def queue_delivery(rpc, current, thread, markdown, submitted, weekly_guard, rele
                            for i in turn.get("items", [])):
                     continue
                 if turn.get("status") in ("completed", "failed", "interrupted") and not transient_interruption(turn):
+                    if not is_weekly and not login_notice:
+                        return _immediate_result(current,thread,"queue",key,markdown,submitted,initial=state)
                     return delivery_result(turn, markdown, is_weekly)
                 break
             time.sleep(2)
         rpc("thread/queue/delete", threadId=thread, queuedSubmissionId=queued)
-        return "unknown"
+        return _unknown(submitted,"queue_timeout")
     finally:
         if path is not None:
             path.unlink(missing_ok=True)
@@ -377,7 +632,7 @@ def conversation(binding, markdown=None, submitted=None, check_only=False, *, we
     if login_notice and (markdown != login_message() or submitted is None or check_only):
         return "canceled"
     thread = binding["thread"]
-    receiver = mac_receiver() and "generation" in binding and not check_only
+    receiver = mac_receiver() and "generation" in binding and (not check_only or "_probe" in binding)
     options = {}
     command = [binding["cli"], "app-server"]
     if receiver:
@@ -390,7 +645,8 @@ def conversation(binding, markdown=None, submitted=None, check_only=False, *, we
             nonlocal expired
             expired = True
             proc.kill()
-        deadline = threading.Timer(VERIFY_SECONDS if check_only else (150 if markdown else 20), expire)
+        timeout = (8 if "_probe" in binding else VERIFY_SECONDS) if check_only else (150 if markdown else 20)
+        deadline = threading.Timer(timeout,expire)
         deadline.start()
         def receive():
             line = proc.stdout.readline()
@@ -417,6 +673,8 @@ def conversation(binding, markdown=None, submitted=None, check_only=False, *, we
             def current():
                 return rpc("thread/read", threadId=thread, includeTurns=True)["thread"]
             if check_only:
+                if "_probe" in binding:
+                    return _probe(current(),thread,binding["_probe"])
                 return check_reply(current, binding)
             # 两个发送方仅将核对会话至提交这一段串行化。锁忙时交回各自的等待逻辑。
             if markdown:
@@ -456,6 +714,7 @@ def conversation(binding, markdown=None, submitted=None, check_only=False, *, we
                                                     "不得执行登录、授权或领取，不得发送链接。仅本轮有效。")
                 turn = rpc("turn/start", threadId=thread, input=[], turnTrigger="automation",
                            additionalContext=context)["turn"]["id"]
+                _anchor(submitted,"turn",turn,markdown)
                 gate.close()
                 while True:
                     event = receive()
@@ -464,6 +723,8 @@ def conversation(binding, markdown=None, submitted=None, check_only=False, *, we
             finally:
                 # 后台进程可能无法读取会话原工作目录，生成后还原原目录。
                 rpc("thread/settings/update", threadId=thread, cwd=state["cwd"])
+            if turn and submitted is not None and not login_notice:
+                return _immediate_result(current,thread,"turn",turn,markdown,submitted)
             state = current()
             if state.get("id") != thread or not turn:
                 return "unknown"
@@ -534,7 +795,16 @@ def stop():
     member.cancel_setup()
     if not config.exists():
         return
+    previous=read(config)
     config.unlink(missing_ok=True)
+    try:
+        directory=_check_dir(previous["scope"])
+        if not directory.is_symlink() and not directory.parent.is_symlink():
+            for path in directory.glob("*.json"):
+                if re.fullmatch("[0-9a-f]{64}",path.stem) and not path.is_symlink():
+                    path.unlink(missing_ok=True)
+    except _CHECK_ERRORS:
+        pass
     startup(False)
     live.unlink(missing_ok=True)
 
@@ -842,18 +1112,21 @@ def send_selection(binding,valid):
         return
     try:
         marker=read(path)
+        def timely():
+            return 0<=time.time()-marker["created"]<86400
         def current():
-            return (valid() and member.still_current(owner) and not member.refresh_blocked() and desktop()
+            return (timely() and valid() and member.still_current(owner) and not member.refresh_blocked() and desktop()
                     and marker["generation"]==binding["generation"]
                     and marker["conversation"]==hashlib.sha256(binding["thread"].encode()).hexdigest()
                     and read(path)==marker)
+        if not timely():
+            if valid() and member.still_current(owner) and read(path)==marker:
+                path.unlink(missing_ok=True)
+            return
         if not current() or not member._SELECTION_ID.fullmatch(marker["id"]):
             return
-        if time.time()-marker["created"]>86400:
-            path.unlink(missing_ok=True)
-            return
         ident=marker["id"]
-        gift=member.request("highlights",dict(action="peek",id=ident),timeout=4)
+        gift=member.request("highlights",dict(action="peek",id=ident),expected_scope=owner,timeout=4)
         if not current():
             return
         if gift.get("status")=="quiet":
@@ -862,16 +1135,28 @@ def send_selection(binding,valid):
         if gift.get("id")!=ident or gift.get("status") not in ("ready","empty","covered"):
             return
         message=member.selection_text(gift,owner)
+        watch=Observation(binding)
         def reserve():
             if not current():
                 return False
-            result=member.request("highlights",dict(action="take",id=ident),timeout=4)
-            if result!={"status":"granted","id":ident} or not current():
+            result=member.request("highlights",dict(action="take",id=ident),expected_scope=owner,timeout=4)
+            if (not isinstance(result,dict) or set(result)-{"status","id","delivery_ticket"}
+                    or result.get("status")!="granted" or result.get("id")!=ident or not current()):
                 return False
             path.unlink(missing_ok=True)
-            return valid() and member.still_current(owner) and desktop()
+            watch.gift=member.gift_proof(ident,"take",result.get("delivery_ticket"))
+            if watch.gift:
+                member.gift_ack(owner,watch.gift,"prepared")
+            return timely() and valid() and member.still_current(owner) and desktop() and not member.refresh_blocked()
         if current():
-            return send_daily(binding,message,reserve)
+            reserve.observation=watch
+            outcome=None
+            try:
+                outcome=send_daily(binding,message,reserve)
+                return outcome
+            finally:
+                if watch.gift and valid():
+                    watch.finish(outcome=="confirmed")
     except member.RefreshRejected:
         raise
     except urllib.error.HTTPError as exc:
@@ -975,6 +1260,7 @@ def run():
         proof = None
         did_submit = False
         stage = "reconcile"
+        observation = None
         try:
             if member.refresh_blocked():
                 # 只等本机登录变化。拒绝标记也可能来自周复盘、回执补传或其他进程。
@@ -1019,9 +1305,17 @@ def run():
             if not weekly_started:
                 weekly_started = True
                 weekly.start(runtime, weekly_valid)
+            if recheck_one(runtime):
+                delivery("confirmed")
+                if state.get("last_failure",{}).get("stage")=="display":
+                    state.pop("last_failure",None)
+            if not valid() or member.refresh_blocked() or day!=member.today():
+                continue
             delivered = member.received(owner, day)
             if delivered or pending_display(owner, day):
-                if delivered and time.monotonic()>=next_selection:
+                # A pending daily receipt forbids resending the daily. A distinct
+                # first-session selection can still be claimed exactly once by take.
+                if (delivered or member.selection_path(owner).is_file()) and time.monotonic()>=next_selection:
                     next_selection=time.monotonic()+30
                     send_selection(runtime,valid)
                 time.sleep(4)
@@ -1081,6 +1375,7 @@ def run():
                 cancel(proof,"day_changed" if day!=member.today() else "already_received")
                 continue
             delivery("downloaded")
+            observation = Observation(runtime,proof,report.pop("_gift_proof",None))
             outcome = "canceled"
             while (valid() and not member.refresh_blocked() and day == member.today()
                    and desktop() and not member.received(owner, day)):
@@ -1096,11 +1391,12 @@ def run():
                     if (not valid() or member.refresh_blocked() or day != member.today() or member.received(owner,day)):
                         return False
                     did_submit = True
-                    member.record(owner, day, "submitted")
+                    member.record(owner, day, "submitted",proof=proof)
                     delivery("submitted")
                     stage = "display"
                     return True
                 stage = "before_submit"
+                before_submit.observation=observation
                 outcome = send_daily(runtime, message, before_submit)
                 if outcome != "busy" or did_submit:
                     break
@@ -1112,16 +1408,22 @@ def run():
                 delivery(final)
                 if final == "confirmed":
                     stage = "confirmation"
-                    member.confirm(owner, proof)
+                    if _same_pending(owner,proof):
+                        member.confirm(owner, proof)
+                    observation.finish(True)
                 else:
+                    observation.finish(False)
                     if mac:
                         state["last_failure"] = failure_info("display", ReceiverError("unconfirmed"))
-                    if not member.received(owner, day):
-                        member.record(owner, day, final)
+                    if _same_pending(owner,proof):
+                        member.record(owner, day, final,proof=proof)
+                    token=member._DISPLAY_DIAGNOSTIC.set(observation.reason)
                     try:
                         member.finish_attempt(owner,proof,final)
                     except (OSError, ValueError, member.http.client.HTTPException):
                         pass
+                    finally:
+                        member._DISPLAY_DIAGNOSTIC.reset(token)
             else:
                 if stage=="submit_refused":
                     if mac:
@@ -1156,12 +1458,18 @@ def run():
                 time.sleep(20)
                 continue
             if did_submit and proof:
+                if observation:
+                    observation.reason="host_error"
+                    observation.finish(False)
+                token=member._DISPLAY_DIAGNOSTIC.set("host_error")
                 try:
                     member.finish_attempt(owner,proof,"unknown")
                 except (OSError, ValueError, member.http.client.HTTPException):
                     pass
-                if not member.received(owner, day):
-                    member.record(owner, day, "unknown")
+                finally:
+                    member._DISPLAY_DIAGNOSTIC.reset(token)
+                if _same_pending(owner,proof):
+                    member.record(owner, day, "unknown",proof=proof)
                 delivery("unknown")
             elif proof:
                 cancel(proof,"submit_interrupted" if stage=="submit_receipt" else "receiver_error")
@@ -1188,4 +1496,5 @@ if __name__ == "__main__":
     if sys.argv[1:] == ["verify"]:
         verify(json.load(sys.stdin))
     if sys.argv[1:] == ["run"]:
+        member._IN_RECEIVER=True
         run()
