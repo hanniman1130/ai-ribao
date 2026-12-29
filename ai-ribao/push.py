@@ -17,8 +17,8 @@ import member
 import urllib.error
 import weekly
 
-VERSION = "push3-fix30"
-RELEASE = "V1.0.0.025"
+VERSION = "push3-fix32"
+RELEASE = "V1.0.0.027"
 VERIFY_SECONDS = 420
 label = "com.ai-dailypaper.member-push"
 config = member.home / "push.json"
@@ -454,7 +454,7 @@ def verify(task):
         matched=False
     if member.account_scope()!=task["scope"] or (scoped and read(config)!=binding):
         return
-    if matched and proof and (task["mode"]!="scheduled" or _same_pending(task["scope"],proof)):
+    if matched and proof and task["mode"]!="selection" and (task["mode"]!="scheduled" or _same_pending(task["scope"],proof)):
         member.confirm(task["scope"],proof)
     if watch:
         watch.finish(matched)

@@ -22,6 +22,7 @@ home = Path.home() / ".local/share/ai-ribao-review9"
 credential = home / "session"
 _RENEWAL_ID = ContextVar("renewal_id", default=None)
 _FIRST_WIRE = ContextVar("first_wire", default=None)
+_DELIVERY_WIRE = ContextVar("delivery_wire", default=None)
 
 WELCOME = """欢迎使用「AI日报·个性化版」！我会根据你的个人偏好，每天从黄开昭的AI日报中，挑出最多3条你可能最关心的内容。
 
@@ -108,10 +109,15 @@ def call(path, data=None, token=None, connected=None, timeout=195):
     headers = {"Content-Type": "application/json"}
     if path in ("refresh","logout") and _RENEWAL_ID.get():
         headers["X-AI-Ribao-Renewal-Id"]=_RENEWAL_ID.get()
-        headers["X-AI-Ribao-Release"]="V1.0.0.025"
-    if path in ("mcp","receipt","online","highlights","automatic/reserve"):
-        headers["X-AI-Ribao-Release"]="V1.0.0.025"
+        headers["X-AI-Ribao-Release"]="V1.0.0.027"
+    if path in ("mcp","receipt","online","highlights","automatic/reserve","first/recover"):
+        headers["X-AI-Ribao-Release"]="V1.0.0.027"
         headers["X-AI-Ribao-Capabilities"]=CAPABILITIES
+        wire = _DELIVERY_WIRE.get()
+        if wire and path in ("receipt","automatic/reserve") and data is wire[2]:
+            headers["X-AI-Ribao-Delivery-Path"] = wire[1]
+            if wire[3] is not None:
+                headers["X-AI-Ribao-Collection-Id"] = wire[3]
         if path in ("receipt","highlights"):
             headers["X-AI-Ribao-Host"]=_HOST.get()
             capable=_HOST.get()=="codex" and (_IN_RECEIVER or os.environ.get("CODEX_THREAD_ID"))
@@ -127,6 +133,8 @@ def call(path, data=None, token=None, connected=None, timeout=195):
             if first and params.get("name")==first[0] and params.get("arguments") is first[1]:
                 key="Selector" if first[0]=="brief_preferences" else "Ticket"
                 headers["X-AI-Ribao-First-"+key]=first[3]
+                if key=="Selector" and first[4]:
+                    headers["X-AI-Ribao-First-Operation"]=first[4]
             pending_scope,counts=_meter_pending(data,token)
             if counts:
                 headers["X-AI-Ribao-Counts"]=json.dumps(counts,separators=(",",":"))
@@ -517,7 +525,7 @@ def checked_release():
         if not all((base/n).is_file() for n in ("SKILL.md","member.py","push.py","weekly.py","让我的AI助手整理偏好.md")):
             return False
         skill=(base/"SKILL.md").read_text(encoding="utf-8")
-        return (push.RELEASE=="V1.0.0.025" and push.VERSION=="push3-fix30"
+        return (push.RELEASE=="V1.0.0.027" and push.VERSION=="push3-fix32"
                 and Path(push.__file__).resolve()==base/"push.py"
                 and f"版本 {push.RELEASE}（{push.VERSION}）" in skill
                 and INSTALL_GUIDE in skill and RECEIVE_NOTE in skill
@@ -906,6 +914,9 @@ def _renew(session,scope,family,limit):
 
 def request(path, data, *, expected_scope=None, **options):
     session,scope,family=_session()
+    wire = _DELIVERY_WIRE.get()
+    if wire and data is wire[2] and scope != wire[0]:
+        raise ValueError("account changed")
     if expected_scope is not None and expected_scope!=scope:
         raise ValueError("account changed")
     state=_renewal_state(session)
@@ -947,12 +958,64 @@ def rpc(name, arguments):
     return output
 
 
-def _download_receipt(scope, proof, attach, protocol):
+def _delivery_route(args, initial, push_receiver, personalized):
+    if args.get("automatic"):
+        return "push" if push_receiver else "scheduled"
+    if args.get("previous") or args.get("redo") or not personalized:
+        return None
+    return "first" if initial else "manual"
+
+
+@contextmanager
+def _delivery_wire(scope, route, payload, key=None):
+    # Only this request, including its one pre-execution 401 retry, owns the
+    # metadata. Never forward it on refresh, text, gifts or another account.
+    marker = _DELIVERY_WIRE.set((scope, route, payload, key))
+    try:
+        yield
+    finally:
+        _DELIVERY_WIRE.reset(marker)
+
+
+def _reserve_delivery(scope, status, route):
+    with _delivery_wire(scope, route, status):
+        return request("automatic/reserve", status)
+
+
+def _attempt_id(value):
+    return isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,96}", value) is not None
+
+
+def _receipt_attempt(scope, route, proof, attach, protocol):
+    """Return the business ack independently of the optional display proof."""
+    if route in ("push", "scheduled"):
+        return _download_receipt(scope, proof, attach, protocol, route=route), proof
+    payload = {**proof, "status":"collected", "attach":attach}
+    if route is None:
+        return request("receipt", payload), proof
+    key = secrets.token_hex(16)
+    with _delivery_wire(scope, route, payload, key):
+        ack = request("receipt", payload)
+    if (not isinstance(ack, dict) or ack.get("ok") is not True
+            or ack.get("pending") or ack.get("replay")):
+        return ack, None
+    if not {"attempt_protocol","attempt_id","collection_id"}.intersection(ack):
+        # A legacy gateway can record business confirmation only.
+        return ack, proof
+    if (ack.get("attempt_protocol") != "collection-v1" or ack.get("status") != "collected"
+            or ack.get("collection_id") != key or not _attempt_id(ack.get("attempt_id"))):
+        # Never downgrade a malformed modern binding to an unnumbered confirmation.
+        return ack, None
+    return ack, {**proof, "attempt_id":ack["attempt_id"]}
+
+
+def _download_receipt(scope, proof, attach, protocol, *, route="scheduled"):
     # Called under delivery_gate. An interrupted exchange keeps its request key even
     # when the process restarts and has to acquire a different reservation.
     payload = dict(proof, status="downloaded", attach=attach)
     if protocol is None:
-        return request("receipt", payload)
+        with _delivery_wire(scope, route, payload):
+            return request("receipt", payload)
     if protocol != "attempt-v1":
         raise ValueError("unsupported receipt protocol")
     import push
@@ -968,7 +1031,9 @@ def _download_receipt(scope, proof, attach, protocol):
     else:
         request_id = secrets.token_hex(16)
         push.write(path, {"download_request_id":request_id})
-    ack = request("receipt", dict(payload, download_request_id=request_id), expected_scope=scope)
+    payload["download_request_id"] = request_id
+    with _delivery_wire(scope, route, payload):
+        ack = request("receipt", payload, expected_scope=scope)
     if not isinstance(ack,dict) or ack.get("download_request_id") != request_id or not still_current(scope):
         raise ValueError("download not verified")
     if ack.get("ok") is not True or ack.get("pending") or ack.get("replay"):
@@ -976,8 +1041,7 @@ def _download_receipt(scope, proof, attach, protocol):
             path.unlink(missing_ok=True)
         return {"ok":False, "status":"blocked"}
     ident = ack.get("attempt_id")
-    if (ack.get("status")!="downloaded" or not isinstance(ident,str)
-            or not re.fullmatch(r"[a-zA-Z0-9_-]{1,96}",ident)):
+    if ack.get("status")!="downloaded" or not _attempt_id(ident):
         raise ValueError("attempt not verified")
     proof["attempt_id"] = ident
     path.unlink(missing_ok=True)
@@ -1465,12 +1529,13 @@ def deliver(report, args, confirm_later=False, *, initial_scope=None, timer_scop
         state=recovery[1] if recovery else push.read(timer_path(scope))
         if isinstance(state,dict) and state.get("retry_mode") in ("slots","wait"):
             timer=state
+    route = _delivery_route(args, initial_scope is not None, confirm_later, allow_selection)
     protocol = None
     if recovery:
         lease=recovery[0]
         protocol=recovery[3]
     elif args.get("automatic"):
-        reservation = request("automatic/reserve", status)
+        reservation = _reserve_delivery(scope, status, route)
         if reservation.get("status") == "already_claimed":
             return {"status": "already_received", "date": day}
         if reservation.get("status") != "reserved":
@@ -1494,10 +1559,7 @@ def deliver(report, args, confirm_later=False, *, initial_scope=None, timer_scop
             if still_current(scope):
                 request("automatic/release",dict(status,lease=lease))
             return {"status":"inactive"}
-        if lease:
-            ack = _download_receipt(scope,proof,attach,protocol)
-        else:
-            ack = request("receipt", {**proof, "status":"collected", "attach":attach})
+        ack, display_proof = _receipt_attempt(scope, route, proof, attach, protocol)
         if recovery and (not still_current(scope) or not isinstance(ack,dict) or ack.get("ok") is not True
                          or ack.get("status")!="downloaded" or ack.get("pending") or ack.get("replay")):
             if still_current(scope):
@@ -1631,10 +1693,15 @@ def deliver(report, args, confirm_later=False, *, initial_scope=None, timer_scop
     elif account_scope() == scope:
         record(scope, day, "collected")
     # 宿主拿到输出后才有可能展示。无可核对的会话时只记领取或提交。
-    if __name__ == "__main__" and os.environ.get("CODEX_THREAD_ID") and not ack.get("replay"):
+    if (__name__ == "__main__" and os.environ.get("CODEX_THREAD_ID") and not ack.get("replay")
+            and (display_proof or gift)):
         import push
         mode = "scheduled" if args.get("automatic") else "previous" if args.get("previous") else "manual"
-        push.verify_later(scope, proof, report["message_markdown"], mode, **({"gift":gift} if gift else {}))
+        if display_proof is None and gift:
+            # Use the original daily block only to locate the gift below the
+            # setup prefix. Selection mode can never confirm a daily attempt.
+            display_proof, mode = proof, "selection"
+        push.verify_later(scope, display_proof, report["message_markdown"], mode, **({"gift":gift} if gift else {}))
     return report
 
 
@@ -1643,7 +1710,7 @@ def deliver(report, args, confirm_later=False, *, initial_scope=None, timer_scop
 _DISPLAY_DIAGNOSTIC=ContextVar("display_diagnostic",default=None)
 _IN_RECEIVER = False
 _HOST = ContextVar("host",default="codex")
-CAPABILITIES = "welcome-v1,highlights-v1,feedback-v3,prompt-retry-v1,counts-v1,swap-check-v1,attempt-v1,highlights-layout-v2,highlights-ack-v1,first-claim-v1"
+CAPABILITIES = "welcome-v1,highlights-v1,feedback-v3,prompt-retry-v1,counts-v1,swap-check-v1,attempt-v1,highlights-layout-v2,highlights-ack-v1,first-claim-v1,first-recovery-v1,collection-v1"
 _SWAP_HINT=ContextVar("swap_hint",default=None)
 FB_QUESTION = ("你愿意让我把你这次和以后对日报的反馈，包括换条原因和阅读取舍，结合当时的推荐内容，"
                "去掉身份信息后整理给团长，帮助改进个性化推荐吗？随时可以说「关闭产品反馈记录」。")
@@ -2619,9 +2686,9 @@ def first_message(scope, skip, body):
     return prefix+"\n\n"+body
 
 
-def _first_rpc(scope, name, args, value):
+def _first_rpc(scope, name, args, value, operation=None):
     # Metadata belongs to this exact RPC, never to show, refresh, receipt or Push.
-    mark=_FIRST_WIRE.set((name,args,scope,value))
+    mark=_FIRST_WIRE.set((name,args,scope,value,operation))
     try:
         return rpc(name,args)
     finally:
@@ -2691,6 +2758,80 @@ def _resume_first(scope, payload):
     return _continue_first(scope,row)
 
 
+def _save_journal(scope, row=None):
+    # Separate from first-claim.json, which is only for an issued ticket.
+    # No preference text, login or credential. Never processed by a timer.
+    import push
+    path=receipt_path(scope,today()).parent/"first-operation.json"
+    try:
+        if row is None:
+            path.unlink(missing_ok=True)
+        elif still_current(scope):
+            push.write(path,row)
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def _recover_saved(scope, row, *, automatic=False):
+    # Under delivery_gate. A single read-only lookup, never a second save.
+    unavailable={"status":"first_unavailable","message":"无法核实这次首领，请先核对已保存的偏好，暂不重复领取。"}
+    if not still_current(scope):
+        return {"status":"account_mismatch"}
+    try:
+        if (not isinstance(row,dict) or set(row)!={"owner","at","selector","revision_hash","operation"}
+                or row["owner"]!=delivery_mark(scope) or type(row["at"]) is not int
+                or not 0<=time.time()-row["at"]<86400
+                or not all(isinstance(row[k],str) and re.fullmatch("[a-f0-9]{64}",row[k])
+                           for k in ("operation","revision_hash"))
+                or first_selector(row["selector"])!=row["selector"]):
+            return unavailable
+    except (ValueError,TypeError):
+        return unavailable
+    body={k:row[k] for k in ("operation","revision_hash","selector")}
+    try:
+        reply=request("first/recover",body,expected_scope=scope,timeout=8)
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401,403):
+            raise
+        exc.close()
+        reply=None
+    except (OSError,http.client.HTTPException,ValueError,TypeError,AttributeError):
+        reply=None
+    if not still_current(scope):
+        return {"status":"account_mismatch"}
+    if (not isinstance(reply,dict) or set(reply)!=set(body)|{"status","first_claim_ticket"}
+            or reply["status"]!="recoverable" or any(reply[k]!=v for k,v in body.items())
+            or not isinstance(reply["first_claim_ticket"],str)
+            or not re.fullmatch("[0-9a-f]{64}",reply["first_claim_ticket"])
+            or not 0<=time.time()-row["at"]<86400):
+        if automatic:
+            return {"status":"first_uncertain","message":"暂时没能核实首领进度。稍后回复「继续首领」即可核对，无需重复提交偏好。"}
+        return unavailable
+    # The response is never passed through to the agent. Continue the same
+    # selector and ticket under the original lock and existing receipt rules.
+    return _finish_first(scope,{"action":"save"},{"status":"saved","first":True},
+                         row["revision_hash"],row["selector"],reply["first_claim_ticket"],row["at"])
+
+
+def recover_first(scope):
+    # Explicit continuation after interruption. No user-supplied identifiers.
+    import push
+    with delivery_gate(scope,foreground=True) as acquired:
+        if not acquired:
+            return {"status":"first_busy"}
+        path=receipt_path(scope,today()).parent/"first-operation.json"
+        try:
+            row=push.read(path) if not path.is_symlink() and path.stat().st_size<=1024 else {}
+        except OSError:
+            row={}
+        if (isinstance(row,dict) and row.get("owner")==delivery_mark(scope)
+                and type(row.get("at")) is int and time.time()-row["at"]>=86400):
+            _save_journal(scope)
+        return _recover_saved(scope,row)
+
+
 def save_and_deliver(args, scope):
     # 在写入前互斥，避免网关切换到 configured 后接收器抢先消费当期信号。
     req=args["request"]
@@ -2708,54 +2849,81 @@ def save_and_deliver(args, scope):
             return {"status":"setup_changed","message":"首次设置已处理，请先核对当前偏好。"}
         offered=req.get("action")=="save" and req.get("confirmed") is True and not only
         data={k:v for k,v in args.items() if k!="first_date"}
-        result=(_first_rpc(scope,"brief_preferences",data,selector) if offered
-                else rpc("brief_preferences",data))
+        if offered:
+            row=dict(owner=delivery_mark(scope),at=int(time.time()),selector=selector,
+                     revision_hash=marker,operation=secrets.token_hex(32))
+            stored=_save_journal(scope,row)
+            try:
+                result=_first_rpc(scope,"brief_preferences",data,selector,row["operation"])
+            except (OSError,http.client.HTTPException,ValueError,AttributeError) as exc:
+                if isinstance(exc,urllib.error.HTTPError) and exc.code not in (408,500,502,503,504):
+                    _save_journal(scope)
+                    raise
+                if isinstance(exc,urllib.error.HTTPError):
+                    exc.close()
+                return _recover_saved(scope,row,automatic=stored)
+        else:
+            _save_journal(scope)
+            result=rpc("brief_preferences",data)
         result=dict(result)
         ticket=result.pop("first_claim_ticket",None)
+        if not offered:
+            ticket=None
+        result.pop("operation",None)
         if not still_current(scope):
             return {"status":"account_mismatch"}
         if result.get("status")!="saved" or result.get("first") is not True:
+            _save_journal(scope)
             return result
-        result=saved_intro(req,result,scope)
-        result.pop("next_action",None)
-        if result.get("status")!="saved":
-            return result
-        path=receipt_path(scope,today()).parent/"first.json"
-        state={"revision_hash":marker}
-        if only:
-            state["defer_day"]=today()
-        try:
-            # 仅作本机重复提交保护，网关仍须核对 revision 及权益账本。
-            import push
-            push.write(path,state)
-        except OSError:
-            pass
-        if only or result.get("replay") or "delivery" in result or result.get("message_markdown"):
-            return result
-        skip=req["action"]=="skip"
-        if not skip and (result.get("preview_date") or result.get("can_redo") or result.get("skipped")):
-            return result
-        try:
-            if not still_current(scope):
-                return {"status":"account_mismatch"}
-            if (offered and isinstance(ticket,str)
-                    and re.fullmatch("[0-9a-f]{64}",ticket)):
-                pending=dict(ticket=ticket,revision_hash=marker,date=selector,
-                             at=int(time.time()),owner=delivery_mark(scope))
-                _store_first(scope,pending)
-                delivery=_continue_first(scope,pending)
-            else:
-                delivery=claim({"date":selector},initial_scope=scope,trial=skip)
-        except (OSError,http.client.HTTPException,ValueError,KeyError,TypeError,AttributeError):
-            delivery={"status":"retry","requested_date":selector,"message":"暂时没能取到日报，稍后可以直接重取，不用再设置偏好。"}
-        if delivery.get("status")=="account_mismatch" or not still_current(scope):
-            return {"status":"account_mismatch"}
-        result["delivery"]=delivery
-        if delivery.get("status")=="ready" and delivery.get("message_markdown"):
-            result["first_message"]=first_message(scope,skip,delivery["message_markdown"])
+        return _finish_first(scope,req,result,marker,selector,ticket,int(time.time()))
+
+
+def _finish_first(scope,req,result,marker,selector,ticket,issued):
+    only=req.get("settings_only") is True
+    result=saved_intro(req,result,scope)
+    result.pop("next_action",None)
+    if result.get("status")!="saved":
+        return result
+    path=receipt_path(scope,today()).parent/"first.json"
+    state={"revision_hash":marker}
+    if only:
+        state["defer_day"]=today()
+    try:
+        # 仅作本机重复提交保护，网关仍须核对 revision 及权益账本。
+        import push
+        push.write(path,state)
+    except OSError:
+        pass
+    if only or result.get("replay") or "delivery" in result or result.get("message_markdown"):
+        _save_journal(scope)
+        return result
+    skip=req["action"]=="skip"
+    if not skip and (result.get("preview_date") or result.get("can_redo") or result.get("skipped")):
+        _save_journal(scope)
+        return result
+    try:
         if not still_current(scope):
             return {"status":"account_mismatch"}
-        return result
+        if (isinstance(ticket,str)
+                and re.fullmatch("[0-9a-f]{64}",ticket)):
+            pending=dict(ticket=ticket,revision_hash=marker,date=selector,
+                         at=issued,owner=delivery_mark(scope))
+            _store_first(scope,pending)
+            _save_journal(scope)
+            delivery=_continue_first(scope,pending)
+        else:
+            _save_journal(scope)
+            delivery=claim({"date":selector},initial_scope=scope,trial=skip)
+    except (OSError,http.client.HTTPException,ValueError,KeyError,TypeError,AttributeError):
+        delivery={"status":"retry","requested_date":selector,"message":"暂时没能取到日报，稍后可以直接重取，不用再设置偏好。"}
+    if delivery.get("status")=="account_mismatch" or not still_current(scope):
+        return {"status":"account_mismatch"}
+    result["delivery"]=delivery
+    if delivery.get("status")=="ready" and delivery.get("message_markdown"):
+        result["first_message"]=first_message(scope,skip,delivery["message_markdown"])
+    if not still_current(scope):
+        return {"status":"account_mismatch"}
+    return result
 
 
 def claim(args,confirm_later=False,checked=None,*,initial_scope=None,guard=None,trial=False,first=None):
@@ -3442,7 +3610,7 @@ def _resume_timer(scope,state,day,saved,eligible):
     if poll.get("status")!="ready" or poll.get("date")!=day or not current():
         return uncertain
     status={"date":day,"profile_version":version}
-    reservation=request("automatic/reserve",status)
+    reservation=_reserve_delivery(scope, status, "scheduled")
     lease=reservation.get("lease") if isinstance(reservation,dict) else None
     if (not isinstance(lease,str) or not lease.strip() or reservation.get("status")!="reserved"
             or reservation.get("pending") or reservation.get("replay")
@@ -3689,13 +3857,15 @@ def local_dispatch(args):
         if args[:1]==["push"] and (setup_path().exists() or timer_path(account_scope()).exists()):
             return {"status":"existing_setup","message":"请先核对已有的接收设置。"}
         return user_output(main(args))
-    if len(args)!=1 or args[0] not in (TOOLS-{"poll_personalized_brief"})|{"save-first"}:
+    if len(args)!=1 or args[0] not in (TOOLS-{"poll_personalized_brief"})|{"save-first","recover-first"}:
         return {"status":"unsupported"}
-    data=json.load(sys.stdin)
+    data={} if args==["recover-first"] else json.load(sys.stdin)
     if not isinstance(data,dict) or data.get("automatic"):
         return {"status":"invalid"}
     scope=account_scope()
-    if args==["save-first"]:
+    if args==["recover-first"]:
+        result=recover_first(scope)
+    elif args==["save-first"]:
         result=save_first(data)
     elif args==["get_personalized_brief"]:
         if claude_code and "previous" in data and not _claude_previous(data):
@@ -3838,6 +4008,8 @@ def _dispatch(args):
     if args == ["auto"]:
         report = auto_report(confirm_later=False)
         return report["message_markdown"] if report.get("status") == "ready" else {"status": report.get("status")}
+    if args == ["recover-first"]:
+        return recover_first(account_scope())
     if args == ["save-first"]:
         return save_first(json.load(sys.stdin))
     if args in (["welcome"], ["welcome","--fill"]):
@@ -3878,6 +4050,7 @@ def _dispatch(args):
                     pass
             _retry_gift(logout_scope,purge=True)
             _store_first(logout_scope,None)
+            _save_journal(logout_scope)
             credential.unlink()
             (home/"renewal.json").unlink(missing_ok=True)
             return result
@@ -3931,7 +4104,7 @@ if __name__ == "__main__":
         result = main(sys.argv[1:])
         if sys.argv[1:2] in (["login-link"],["login-finish"],["login-resume"],["get"],["welcome"]):
             result = user_output(result)
-        if sys.argv[1:2] in (["save-first"],["brief_preferences"]) and isinstance(result,dict):
+        if sys.argv[1:2] in (["save-first"],["recover-first"],["brief_preferences"]) and isinstance(result,dict):
             result=result.get("first_message") or result
         print(result if isinstance(result,str) else json.dumps(result, ensure_ascii=False))
     except urllib.error.HTTPError as error:
