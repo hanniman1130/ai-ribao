@@ -17,8 +17,8 @@ import member
 import urllib.error
 import weekly
 
-VERSION = "push3-fix32"
-RELEASE = "V1.0.0.027"
+VERSION = "push3-fix33"
+RELEASE = "V1.0.0.028"
 VERIFY_SECONDS = 420
 label = "com.ai-dailypaper.member-push"
 config = member.home / "push.json"
@@ -1104,12 +1104,16 @@ def pending_display(scope, day):
 
 
 def send_selection(binding,valid):
-    # Only called after today's daily delivery. Never poll for accounts without this
-    # first-session marker. Never enter the daily claim, quota or confirmation paths.
+    # Retain the original binding. A first edition still being prepared
+    # must not prevent an independently ready redo from being claimed.
+    for path in member.selection_paths(binding["scope"]):
+        outcome=_send_pending_selection(binding,valid,path)
+        if outcome is not None:
+            return outcome
+
+
+def _send_pending_selection(binding,valid,path):
     owner=binding["scope"]
-    path=member.selection_path(owner)
-    if not path.is_file():
-        return
     try:
         marker=read(path)
         def timely():
@@ -1126,25 +1130,36 @@ def send_selection(binding,valid):
         if not current() or not member._SELECTION_ID.fullmatch(marker["id"]):
             return
         ident=marker["id"]
+        edition="first" if path==member.selection_path(owner) else "redo"
+        if edition=="redo" and path!=member.selection_path(owner,ident):
+            return
         gift=member.request("highlights",dict(action="peek",id=ident),expected_scope=owner,timeout=4)
         if not current():
             return
         if gift.get("status")=="quiet":
-            path.unlink(missing_ok=True)
+            if gift.get("id",ident)==ident and gift.get("edition",edition)==edition:
+                path.unlink(missing_ok=True)
             return
-        if gift.get("id")!=ident or gift.get("status") not in ("ready","empty","covered"):
+        if gift.get("id")!=ident or gift.get("edition","first")!=edition:
             return
-        message=member.selection_text(gift,owner)
+        no_new=(edition=="redo" and gift.get("status")=="no_new" and gift.get("reason") in ("empty","covered"))
+        if no_new:
+            message=member._selection_message(gift,"peek",edition,owner)
+        elif gift.get("status") in ("ready","empty","covered"):
+            message=member.selection_text(gift,owner)
+        else:
+            return
         watch=Observation(binding)
         def reserve():
             if not current():
                 return False
             result=member.request("highlights",dict(action="take",id=ident),expected_scope=owner,timeout=4)
-            if (not isinstance(result,dict) or set(result)-{"status","id","delivery_ticket"}
+            if (not isinstance(result,dict) or set(result)-{"status","id","delivery_ticket","edition"}
+                    or result.get("edition",edition)!=edition
                     or result.get("status")!="granted" or result.get("id")!=ident or not current()):
                 return False
             path.unlink(missing_ok=True)
-            watch.gift=member.gift_proof(ident,"take",result.get("delivery_ticket"))
+            watch.gift=None if no_new else member.gift_proof(ident,"take",result.get("delivery_ticket"))
             if watch.gift:
                 member.gift_ack(owner,watch.gift,"prepared")
             return timely() and valid() and member.still_current(owner) and desktop() and not member.refresh_blocked()
@@ -1315,7 +1330,7 @@ def run():
             if delivered or pending_display(owner, day):
                 # A pending daily receipt forbids resending the daily. A distinct
                 # first-session selection can still be claimed exactly once by take.
-                if (delivered or member.selection_path(owner).is_file()) and time.monotonic()>=next_selection:
+                if time.monotonic()>=next_selection and (delivered or any(member.selection_paths(owner))):
                     next_selection=time.monotonic()+30
                     send_selection(runtime,valid)
                 time.sleep(4)

@@ -109,9 +109,9 @@ def call(path, data=None, token=None, connected=None, timeout=195):
     headers = {"Content-Type": "application/json"}
     if path in ("refresh","logout") and _RENEWAL_ID.get():
         headers["X-AI-Ribao-Renewal-Id"]=_RENEWAL_ID.get()
-        headers["X-AI-Ribao-Release"]="V1.0.0.027"
+        headers["X-AI-Ribao-Release"]="V1.0.0.028"
     if path in ("mcp","receipt","online","highlights","automatic/reserve","first/recover"):
-        headers["X-AI-Ribao-Release"]="V1.0.0.027"
+        headers["X-AI-Ribao-Release"]="V1.0.0.028"
         headers["X-AI-Ribao-Capabilities"]=CAPABILITIES
         wire = _DELIVERY_WIRE.get()
         if wire and path in ("receipt","automatic/reserve") and data is wire[2]:
@@ -525,7 +525,7 @@ def checked_release():
         if not all((base/n).is_file() for n in ("SKILL.md","member.py","push.py","weekly.py","让我的AI助手整理偏好.md")):
             return False
         skill=(base/"SKILL.md").read_text(encoding="utf-8")
-        return (push.RELEASE=="V1.0.0.027" and push.VERSION=="push3-fix32"
+        return (push.RELEASE=="V1.0.0.028" and push.VERSION=="push3-fix33"
                 and Path(push.__file__).resolve()==base/"push.py"
                 and f"版本 {push.RELEASE}（{push.VERSION}）" in skill
                 and INSTALL_GUIDE in skill and RECEIVE_NOTE in skill
@@ -1257,8 +1257,51 @@ _SELECTION_ID = re.compile(r"[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}")
 _SELECTION_URL = re.compile(r"https://wx\.zsxq\.com/group/28512128481421/topic/[1-9][0-9]*")
 
 
-def selection_path(scope):
-    return receipt_path(scope,"selection-pending")
+SELECTION_REDO_HINT = "如果这份精选不够贴合，可以补充一下最近在忙什么，再说「按新偏好重做30天精选」。有一次免费重做机会。"
+SELECTION_REDO_WAIT = "重做版还在准备中。想先看原来的内容，可以说「看第一份精选」。"
+SELECTION_UNCERTAIN = "暂时无法确认这次请求的结果。请稍后说「查一下精选进度」，不用重复提交。"
+
+
+def selection_path(scope, redo_id=None):
+    # The legacy marker belongs only to the first edition. A new reservation
+    # must not be deleted by a delayed acknowledgement for an earlier one.
+    if redo_id is None:
+        return receipt_path(scope,"selection-pending")
+    if not isinstance(redo_id,str) or not _SELECTION_ID.fullmatch(redo_id):
+        raise ValueError("selection id")
+    return receipt_path(scope,"selection-redo-"+redo_id)
+
+
+def selection_paths(scope):
+    first=selection_path(scope)
+    if first.is_file():
+        yield first
+    for path in first.parent.glob("selection-redo-*.json"):
+        if _SELECTION_ID.fullmatch(path.stem.removeprefix("selection-redo-")) and path.is_file():
+            yield path
+
+
+def _track_selection(scope, gift):
+    import push
+    ident=gift["id"]
+    edition=gift.get("edition","first")
+    if edition not in ("first","redo") or not _SELECTION_ID.fullmatch(ident):
+        raise ValueError("selection")
+    if _local_workspace.get() is not None:
+        return
+    binding=push.read(push.config)
+    if (binding.get("scope")!=scope or not binding.get("generation") or not binding.get("thread")
+            or binding["thread"]!=os.environ.get("CODEX_THREAD_ID") or not still_current(scope)):
+        return
+    path=selection_path(scope,ident if edition=="redo" else None)
+    marker=dict(id=ident,generation=binding["generation"],
+                conversation=hashlib.sha256(binding["thread"].encode()).hexdigest())
+    old=push.read(path)
+    if isinstance(old,dict) and all(old.get(k)==v for k,v in marker.items()):
+        return
+    path.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+    push.write(path,dict(marker,created=time.time()))
+
 
 
 _GIFT_STAGES = ("confirmed","unknown","prepared")
@@ -1406,8 +1449,16 @@ def selection_text(gift,scope):
     if str(anchor)!=gift["as_of"] or anchor>date(today()):
         raise ValueError("archive")
     status,items=gift["status"],gift["items"]
+    edition=gift.get("edition","first")
+    if edition not in ("first","redo") or (edition=="redo" and status!="ready"):
+        raise ValueError("edition")
+    title=SELECTION_TITLE+("（重做版）" if edition=="redo" else "")
+    hint=""
+    if edition=="first" and gift.get("redo_hint") is True:
+        hint="\n\n"+(SELECTION_REDO_HINT if status=="ready" else
+            "补充一下最近在忙什么，再说「按新偏好重做30天精选」，可以免费重做一次。")
     if status in ("empty","covered") and items==[]:
-        return SELECTION_TITLE+"\n\n"+(SELECTION_NONE if status=="empty" else SELECTION_COVERED)
+        return title+"\n\n"+(SELECTION_NONE if status=="empty" else SELECTION_COVERED)+hint
     if status!="ready" or not isinstance(items,list) or not 1<=len(items)<=15:
         raise ValueError("items")
     lines=[]
@@ -1438,14 +1489,14 @@ def selection_text(gift,scope):
         raise ValueError("topic mismatch")
     if len(lines)>3:
         try:
-            local=_selection_file(scope,gift["id"],"# "+SELECTION_TITLE+"\n\n"+"\n\n".join(lines)+"\n")
+            local=_selection_file(scope,gift["id"],"# "+title+"\n\n"+"\n\n".join(lines)+"\n")
             lines=lines[:3]+[f"[查看完整精选](<{local.as_posix()}>)"]
         except (OSError,ValueError):
             # On a host without safe local links, keep the whole verified original readable.
             pass
     if not still_current(scope):
         raise ValueError("changed")
-    return SELECTION_TITLE+"\n\n"+"\n\n".join(lines)
+    return title+"\n\n"+"\n\n".join(lines)+hint
 
 
 def selection_attachment(ack,scope):
@@ -1455,39 +1506,98 @@ def selection_attachment(ack,scope):
         return ""
     try:
         if gift.get("status")=="pending":
-            if not _SELECTION_ID.fullmatch(gift["id"]):
-                return ""
-            if _local_workspace.get() is None:
-                binding=push.read(push.config)
-                if (binding.get("scope")==scope and binding.get("thread") and binding.get("generation")
-                        and binding["thread"]==os.environ.get("CODEX_THREAD_ID")):
-                    path=selection_path(scope)
-                    path.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
-                    push.write(path,dict(id=gift["id"],generation=binding["generation"],
-                                         conversation=hashlib.sha256(binding["thread"].encode()).hexdigest(),created=time.time()))
-            return SELECTION_WAIT
+            _track_selection(scope,gift)
+            return SELECTION_REDO_WAIT if gift.get("edition")=="redo" else SELECTION_WAIT
         message=selection_text(gift,scope)
-        selection_path(scope).unlink(missing_ok=True)
+        path=selection_path(scope,gift["id"] if gift.get("edition")=="redo" else None)
+        marker=push.read(path)
+        if isinstance(marker,dict) and marker.get("id")==gift["id"] and still_current(scope):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass  # The server still arbitrates show vs. automatic take.
         return message
     except (KeyError,ValueError,TypeError,OSError,AttributeError,OverflowError):
         return ""
 
 
-def show_selection():
+def _selection_message(gift,action,edition,scope):
+    status=gift.get("status")
+    section=gift.get("edition","first")
+    if status=="upgrade_required":
+        return upgrade_hint(scope,"highlights",gift) or SELECTION_UNAVAILABLE
+    if status=="absent":
+        if edition=="redo":
+            return "还没有可重看的重做版。可以说「查一下精选进度」。"
+        return "这个账号还没有可重看的30天精选。"
+    if status=="pending":
+        if section not in ("first","redo") or (edition and edition!=section):
+            return SELECTION_UNAVAILABLE
+        if (action=="redo" and section=="redo") or (action=="recover" and section=="first"):
+            try:
+                _track_selection(scope,gift)
+            except OSError:
+                pass  # The archive is still available for manual retrieval.
+        if section=="redo":
+            if action=="redo" and gift.get("created") is True:
+                return ("已开始按新偏好重新筛选。第一份会保留，第二份做好后才会用掉这次机会。"
+                        "稍后可以说「看重做版」。")
+            return SELECTION_REDO_WAIT
+        if gift.get("recovering") is True:
+            return "正在恢复第一份精选，不会用掉重做机会。稍后可以说「看看我的30天精选」。"
+        if action=="redo":
+            return "第一份还在准备中。等它做好后，你可以先看看，再决定要不要用新偏好重做。"
+        return "第一份30天精选还在准备中，请稍后再看。不会用掉重做机会。"
+    if status=="no_new":
+        if gift.get("reason") not in ("empty","covered"):
+            return SELECTION_UNAVAILABLE
+        result="按你补充的偏好，这批日报里暂时没找到值得再推荐的新内容。重做机会还在。想重看原来的内容，可以说「看第一份精选」。"
+        if gift.get("reason")=="empty":
+            result+="\n\n"+SELECTION_NONE.split("\n\n",1)[1]
+        return result
+    return {
+        "eligible":"你还有一次免费重做机会。回复「按新偏好重做30天精选」，就会从第一次的那批日报中重新筛选。",
+        "unchanged":"你还有一次免费重做机会。和做第一份时相比，你的阅读偏好还没变。最近在忙哪件具体的事？我可以帮你把它补进去。",
+        "used":"这次新人福利的免费重做机会已经用过了。你可以随时说「看第一份精选」或「看重做版」。",
+        "daily_limit":"今天已经按两组偏好筛选过，都没有新内容。重做机会还在，明天（北京时间）可以再试。",
+        "not_eligible":"这个账号暂时没有可用的新人精选资格。",
+        "recoverable":"第一份精选还没有正常完成。可以说「帮我恢复第一份精选」，不占用重做机会。",
+        "disabled":"暂时无法新建重做版。已完成的精选仍可通过「看看我的30天精选」找回。",
+    }.get(status,SELECTION_UNAVAILABLE)
+
+
+def selection_command(args):
+    if args in (["show"],["status"],["recover"]):
+        return show_selection(args[0])
+    if args in (["show","first"],["show","redo"]):
+        return show_selection("show",args[1])
+    if args==["redo","--confirmed"]:
+        return show_selection("redo")
+    return {"status":"unsupported"}
+
+
+def show_selection(action="show",edition=None):
     try:
         scope=account_scope()
-        _retry_gift(scope)
+        if action=="show":
+            _retry_gift(scope)
         if not still_current(scope):
             return SELECTION_UNAVAILABLE
-        gift=request("highlights",{"action":"show"})
-        if not still_current(scope):
+        body={"action":action}
+        if edition:
+            body["edition"]=edition
+        if action=="redo":
+            body["confirmed"]=True
+            body["request_id"]=secrets.token_hex(16)
+        gift=request("highlights",body,expected_scope=scope)
+        if not isinstance(gift,dict) or not still_current(scope):
             return SELECTION_UNAVAILABLE
-        if gift.get("status")=="upgrade_required":
-            return upgrade_hint(scope,"highlights",gift) or SELECTION_UNAVAILABLE
-        if gift.get("status")=="absent":
-            return "这个账号还没有可重看的30天精选。"
-        if gift.get("status")=="pending":
-            return "你的30天精选还在准备中，请稍后再看。"
+        if gift.get("status") not in ("ready","empty","covered"):
+            return _selection_message(gift,action,edition,scope)
+        actual=gift.get("edition","first")
+        if (action not in ("show","recover") or (edition and actual!=edition)
+                or (action=="recover" and actual!="first")):
+            return SELECTION_UNAVAILABLE
         message=selection_attachment({"highlights":gift},scope)
         if not message:
             return SELECTION_UNAVAILABLE
@@ -1503,8 +1613,10 @@ def show_selection():
                 except _ACK_ERRORS:
                     pass
         return message
+    except RefreshRejected:
+        raise
     except (KeyError,ValueError,TypeError,OSError,AttributeError,http.client.HTTPException):
-        return SELECTION_UNAVAILABLE
+        return SELECTION_UNCERTAIN if action in ("redo","recover") else SELECTION_UNAVAILABLE
 
 
 def deliver(report, args, confirm_later=False, *, initial_scope=None, timer_scope=None, recovery=None, allow_selection=True):
@@ -1710,7 +1822,7 @@ def deliver(report, args, confirm_later=False, *, initial_scope=None, timer_scop
 _DISPLAY_DIAGNOSTIC=ContextVar("display_diagnostic",default=None)
 _IN_RECEIVER = False
 _HOST = ContextVar("host",default="codex")
-CAPABILITIES = "welcome-v1,highlights-v1,feedback-v3,prompt-retry-v1,counts-v1,swap-check-v1,attempt-v1,highlights-layout-v2,highlights-ack-v1,first-claim-v1,first-recovery-v1,collection-v1"
+CAPABILITIES = "welcome-v1,highlights-v1,feedback-v3,prompt-retry-v1,counts-v1,swap-check-v1,attempt-v1,highlights-layout-v2,highlights-ack-v1,first-claim-v1,first-recovery-v1,collection-v1,highlights-redo-v1"
 _SWAP_HINT=ContextVar("swap_hint",default=None)
 FB_QUESTION = ("你愿意让我把你这次和以后对日报的反馈，包括换条原因和阅读取舍，结合当时的推荐内容，"
                "去掉身份信息后整理给团长，帮助改进个性化推荐吗？随时可以说「关闭产品反馈记录」。")
@@ -3811,7 +3923,7 @@ def local_dispatch(args):
     if claude_code:
         args=args[1:]
     if args[:1]==["highlights"]:
-        return show_selection() if args==["highlights","show"] else {"status":"unsupported"}
+        return selection_command(args[1:])
     if args==["install-guide"]:
         guide=install_guide()
         if guide==INSTALL_GUIDE:
@@ -3933,7 +4045,7 @@ def _dispatch(args):
     if os.name != "nt":
         os.umask(0o077)
     if args[:1]==["highlights"]:
-        return show_selection() if args==["highlights","show"] else {"status":"unsupported"}
+        return selection_command(args[1:])
     if args==["after-install","--login-and-push"]:
         return user_output(after_package(True))
     if args==["after-upgrade","--push"]:
@@ -4092,7 +4204,7 @@ def _dispatch(args):
             result = request(args[0], data)
         return result
     return ("feedback turn/begin/decide/retry | version [旧版号] | after-install --login-and-push | after-upgrade --push | login-link [--push/--manual] | login-finish | login-resume | welcome | push status/accept/manual/continue/stop | preferences | "
-            "schedule | auto | get [日期] | text 日期 | highlights show | logout | " + " | ".join(sorted(TOOLS)))
+            "schedule | auto | get [日期] | text 日期 | highlights show [first|redo] | highlights status | highlights recover | highlights redo --confirmed | logout | " + " | ".join(sorted(TOOLS)))
 
 
 if __name__ == "__main__":
