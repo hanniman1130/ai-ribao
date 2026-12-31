@@ -28,11 +28,9 @@ WELCOME = """欢迎使用「AI日报·个性化版」！我会根据你的个人
 
 为了更好地了解你，想先问问：
 
-**① 最近在忙什么呢？有哪些事情、行业或领域，希望我每天帮你特别留意？**
+**① 最近在忙什么，或者有什么想解决的问题？工作、学习、生活都可以。**
 
-比如，最近正在做AI教育产品，或者长期关注Agent、自动驾驶、机器人等领域。
-
-直接回复我就好，一句话也可以，越具体越好。
+比如，我在做 AI 教育产品，最近想提高用户留存。或者，我想用 AI 帮自己学好英语。也可以直接告诉我你关注的领域。
 
 **② 让你的AI助手帮忙整理**
 
@@ -109,10 +107,12 @@ def call(path, data=None, token=None, connected=None, timeout=195):
     headers = {"Content-Type": "application/json"}
     if path in ("refresh","logout") and _RENEWAL_ID.get():
         headers["X-AI-Ribao-Renewal-Id"]=_RENEWAL_ID.get()
-        headers["X-AI-Ribao-Release"]="V1.0.0.028"
-    if path in ("mcp","receipt","online","highlights","automatic/reserve","first/recover"):
-        headers["X-AI-Ribao-Release"]="V1.0.0.028"
+        headers["X-AI-Ribao-Release"]="V1.0.0.030"
+    if path in ("mcp","receipt","online","highlights","automatic/reserve","first/recover","pause-notice"):
+        headers["X-AI-Ribao-Release"]="V1.0.0.030"
         headers["X-AI-Ribao-Capabilities"]=CAPABILITIES
+        if path=="pause-notice":
+            headers["X-AI-Ribao-Host"]=_HOST.get()
         wire = _DELIVERY_WIRE.get()
         if wire and path in ("receipt","automatic/reserve") and data is wire[2]:
             headers["X-AI-Ribao-Delivery-Path"] = wire[1]
@@ -525,7 +525,7 @@ def checked_release():
         if not all((base/n).is_file() for n in ("SKILL.md","member.py","push.py","weekly.py","让我的AI助手整理偏好.md")):
             return False
         skill=(base/"SKILL.md").read_text(encoding="utf-8")
-        return (push.RELEASE=="V1.0.0.028" and push.VERSION=="push3-fix33"
+        return (push.RELEASE=="V1.0.0.030" and push.VERSION=="push3-fix35"
                 and Path(push.__file__).resolve()==base/"push.py"
                 and f"版本 {push.RELEASE}（{push.VERSION}）" in skill
                 and INSTALL_GUIDE in skill and RECEIVE_NOTE in skill
@@ -910,6 +910,40 @@ def _renew(session,scope,family,limit):
         save({**fresh,"scope":scope},login_origin=session.get("login_origin"),
              renew_family=family,renew_scope=returned)
         return fresh["token"]
+
+
+_RECEIVER_STAGES = frozenset((
+    "self_check", "launch", "initialize", "thread_read", "thread_resume",
+    "queue", "submit_receipt", "display", "gateway", "download", "recovered",
+))
+_RECEIVER_REASONS = frozenset((
+    "cli_missing", "node_missing", "dependency_missing", "launch_failed", "cli_exit",
+    "timeout", "connection_lost", "thread_mismatch", "thread_unavailable", "rpc_error",
+    "queue_failed", "io_error", "network_error", "http_error", "unconfirmed", "refused", "ready",
+))
+
+
+def receiver_health(scope, stage, reason):
+    """Best-effort diagnostics. No renewal, new device identity, business retry or outbox."""
+    system = {"win32": "windows", "darwin": "macos"}.get(sys.platform)
+    if (not _IN_RECEIVER or _HOST.get() != "codex" or not system
+            or type(stage) is not str or stage not in _RECEIVER_STAGES
+            or type(reason) is not str or reason not in _RECEIVER_REASONS
+            or (stage == "recovered") != (reason == "ready")):
+        return False
+    try:
+        session, owner, family = _session()
+        if (owner != scope or _renewal_state(session).get("rejected") is True
+                or _session() != (session, owner, family)):
+            return False
+        body = {"os": system, "release": "V1.0.0.030", "stage": stage, "reason": reason}
+        reply = call("receiver/health", body, session["token"], timeout=2)
+        return isinstance(reply, dict) and reply.get("ok") is True
+    except urllib.error.HTTPError as error:
+        error.close()
+    except (OSError, ValueError, TypeError, RecursionError, http.client.HTTPException):
+        pass
+    return False
 
 
 def request(path, data, *, expected_scope=None, **options):
@@ -1822,7 +1856,7 @@ def deliver(report, args, confirm_later=False, *, initial_scope=None, timer_scop
 _DISPLAY_DIAGNOSTIC=ContextVar("display_diagnostic",default=None)
 _IN_RECEIVER = False
 _HOST = ContextVar("host",default="codex")
-CAPABILITIES = "welcome-v1,highlights-v1,feedback-v3,prompt-retry-v1,counts-v1,swap-check-v1,attempt-v1,highlights-layout-v2,highlights-ack-v1,first-claim-v1,first-recovery-v1,collection-v1,highlights-redo-v1"
+CAPABILITIES = "welcome-v1,highlights-v1,feedback-v3,prompt-retry-v1,counts-v1,swap-check-v1,attempt-v1,highlights-layout-v2,highlights-ack-v1,first-claim-v1,first-recovery-v1,collection-v1,highlights-redo-v1,pause-notice-v1"
 _SWAP_HINT=ContextVar("swap_hint",default=None)
 FB_QUESTION = ("你愿意让我把你这次和以后对日报的反馈，包括换条原因和阅读取舍，结合当时的推荐内容，"
                "去掉身份信息后整理给团长，帮助改进个性化推荐吗？随时可以说「关闭产品反馈记录」。")
@@ -2634,6 +2668,8 @@ def receiver_notice(view,receiver):
 def user_output(result):
     # 首领时让助手只收到可直接展示的成稿，避免从多个结构化字段二次摘要。
     if isinstance(result,dict):
+        if result.get("status")=="pause_notice" and isinstance(result.get("text"),str):
+            return result["text"]
         if result.get("status")=="ready" and result.get("message_markdown"):
             return result["message_markdown"]
         if result.get("status") in ("push_pending","receiver_unavailable") and isinstance(result.get("welcome"),str) and result["welcome"]:
@@ -3038,6 +3074,71 @@ def _finish_first(scope,req,result,marker,selector,ticket,issued):
     return result
 
 
+def take_pause_notice(channel,scope,day):
+    """One authorized first-day notice. Never use the issue receipt or retry budget."""
+    import uuid
+    if channel not in ("manual","scheduled","instant") or day!=today() or not still_current(scope):
+        return None
+    body=dict(action="take",channel=channel,date=day,request_id=str(uuid.uuid4()))
+    # The server returns the same notice for this request ID. A lost response
+    # must never start another reservation or fall through to a daily claim.
+    for attempt in range(2):
+        try:
+            reply=request("pause-notice",body,expected_scope=scope,timeout=10)
+            break
+        except urllib.error.HTTPError:
+            raise
+        except (OSError,http.client.HTTPException):
+            if attempt or not still_current(scope) or today()!=day:
+                raise
+    if not isinstance(reply,dict) or reply.get("status")!="pause_notice" or reply.get("date")!=day:
+        return None
+    text=reply.get("text")
+    key=reply.get("notice_id")
+    if (not isinstance(key,str) or not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",key)
+            or not isinstance(text,str) or not text.strip() or len(text)>4000
+            or re.search(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069\ud800-\udfff]",text)
+            or not still_current(scope) or today()!=day):
+        return None
+    return dict(status="pause_notice",date=day,notice_id=key,request_id=body["request_id"],text=text)
+
+
+def finish_pause_notice(scope,notice,outcome):
+    # Never retry the conversation to repair a missing acknowledgement.
+    if not still_current(scope) or outcome not in ("confirmed","submitted","unknown","not_submitted"):
+        return False
+    try:
+        result=request("pause-notice",dict(action="result",channel="instant",date=notice["date"],
+            request_id=notice["request_id"],notice_id=notice["notice_id"],outcome=outcome),
+            expected_scope=scope,timeout=10)
+        return isinstance(result,dict) and result.get("ok") is True
+    except (OSError,http.client.HTTPException,ValueError):
+        return False
+
+
+def _pause_result(report,scope,channel,guard=None):
+    # The ordinary short answer remains available if another channel won.
+    day=report.get("date")
+    fallback={"status":"no_issue"} if channel=="scheduled" else {
+        k:v for k,v in report.items() if k!="pause_notice"}
+    if day!=today() or not still_current(scope) or (guard and not guard()):
+        return {"status":"inactive"}
+    if channel=="scheduled" and request("schedule",{"action":"show"}).get("enabled") is not True:
+        return {"status":"paused"}
+    try:
+        notice=take_pause_notice(channel,scope,day)
+    except (RefreshRejected,urllib.error.HTTPError):
+        raise
+    except (OSError,http.client.HTTPException,ValueError):
+        notice=None
+    if not still_current(scope) or day!=today() or (guard and not guard()):
+        return {"status":"inactive"}
+    if not notice:
+        return fallback
+    # No service IDs, display attempts, upgrade offers or reading artifacts.
+    return {"status":"pause_notice","date":day,"text":notice["text"]}
+
+
 def claim(args,confirm_later=False,checked=None,*,initial_scope=None,guard=None,trial=False,first=None):
     background=bool(args.get("automatic"))
     if background and (args.get("date")!="today" or args.get("redo") or args.get("previous")):
@@ -3110,6 +3211,10 @@ def claim(args,confirm_later=False,checked=None,*,initial_scope=None,guard=None,
                 return {"status":"inactive"}
             return deliver(report,args,confirm_later=confirm_later,timer_scope=scope)
         return deliver(report,args,confirm_later=confirm_later)
+    if (report.get("status")=="no_issue" and report.get("pause_notice") is True
+            and initial_scope is None and first is None and not trial and not confirm_later
+            and args.get("date")=="today" and not args.get("previous") and not args.get("redo")):
+        return _pause_result(report,scope,"scheduled" if background else "manual",guard)
     if report.get("status")=="preferences_required" and not background and not args.get("previous"):
         return welcome_view(report)
     if args.get("redo") and report.get("status")=="redo_unavailable":
@@ -3211,6 +3316,8 @@ def _auto_report(confirm_later, *, guard=None):
             except ValueError:
                 return {"status": "blocked"}
         raise
+    if state.get("status")=="no_issue" and state.get("pause_notice") is True and not confirm_later:
+        return _pause_result(state,scope,"scheduled",guard)
     if state.get("status") not in ("ready", "preparing"):
         return {"status": state.get("status", "unavailable")}
     try:
@@ -3790,6 +3897,8 @@ def local_attempt(scope,state,day):
     report=background_delivery(run)
     if not still_current(scope) or today()!=day:
         return {"status":"account_mismatch"}
+    if report.get("status")=="pause_notice" and report.get("date")==day:
+        return report["text"]
     if report.get("status")=="ready" and report.get("date")==day:
         return report["message_markdown"]
     return {"status":report.get("status","blocked")}
@@ -4119,6 +4228,8 @@ def _dispatch(args):
         return weekly.lookup(account_scope(), os.environ["CODEX_THREAD_ID"], json.load(sys.stdin)["message"])
     if args == ["auto"]:
         report = auto_report(confirm_later=False)
+        if report.get("status")=="pause_notice":
+            return report["text"]
         return report["message_markdown"] if report.get("status") == "ready" else {"status": report.get("status")}
     if args == ["recover-first"]:
         return recover_first(account_scope())
