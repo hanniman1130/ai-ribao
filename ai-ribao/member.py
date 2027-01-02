@@ -14,7 +14,7 @@ import http.client
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timedelta, timezone
+from datetime import date as calendar_date, datetime, timedelta, timezone
 from pathlib import Path
 
 endpoint = "https://101.42.42.153/ribao-verify9/"
@@ -107,9 +107,9 @@ def call(path, data=None, token=None, connected=None, timeout=195):
     headers = {"Content-Type": "application/json"}
     if path in ("refresh","logout") and _RENEWAL_ID.get():
         headers["X-AI-Ribao-Renewal-Id"]=_RENEWAL_ID.get()
-        headers["X-AI-Ribao-Release"]="V1.0.0.030"
+        headers["X-AI-Ribao-Release"]="V1.0.0.031"
     if path in ("mcp","receipt","online","highlights","automatic/reserve","first/recover","pause-notice"):
-        headers["X-AI-Ribao-Release"]="V1.0.0.030"
+        headers["X-AI-Ribao-Release"]="V1.0.0.031"
         headers["X-AI-Ribao-Capabilities"]=CAPABILITIES
         if path=="pause-notice":
             headers["X-AI-Ribao-Host"]=_HOST.get()
@@ -525,7 +525,7 @@ def checked_release():
         if not all((base/n).is_file() for n in ("SKILL.md","member.py","push.py","weekly.py","让我的AI助手整理偏好.md")):
             return False
         skill=(base/"SKILL.md").read_text(encoding="utf-8")
-        return (push.RELEASE=="V1.0.0.030" and push.VERSION=="push3-fix35"
+        return (push.RELEASE=="V1.0.0.031" and push.VERSION=="push3-fix36"
                 and Path(push.__file__).resolve()==base/"push.py"
                 and f"版本 {push.RELEASE}（{push.VERSION}）" in skill
                 and INSTALL_GUIDE in skill and RECEIVE_NOTE in skill
@@ -936,7 +936,7 @@ def receiver_health(scope, stage, reason):
         if (owner != scope or _renewal_state(session).get("rejected") is True
                 or _session() != (session, owner, family)):
             return False
-        body = {"os": system, "release": "V1.0.0.030", "stage": stage, "reason": reason}
+        body = {"os": system, "release": "V1.0.0.031", "stage": stage, "reason": reason}
         reply = call("receiver/health", body, session["token"], timeout=2)
         return isinstance(reply, dict) and reply.get("ok") is True
     except urllib.error.HTTPError as error:
@@ -3116,6 +3116,47 @@ def finish_pause_notice(scope,notice,outcome):
         return False
 
 
+def _pause_dates(data, day):
+    """Accept a complete inclusive interval, never infer a pause from text."""
+    if not isinstance(data,dict):
+        return None
+    try:
+        start,end,resume=(data[k] for k in ("pause_start","pause_end","next_check_date"))
+        if not all(isinstance(d,str) and calendar_date.fromisoformat(d).isoformat()==d
+                   for d in (start,end,resume)):
+            return None
+        if start<=day<=end and (calendar_date.fromisoformat(resume)-timedelta(days=1)).isoformat()==end:
+            return dict(pause_start=start,pause_end=end,next_check_date=resume)
+    except (KeyError,ValueError,OverflowError):
+        pass
+    return None
+
+
+def _pause_cache(scope,day,report=None):
+    # One account-local date range. Never store a notice, grant or receipt.
+    import push
+    path=home/"pause-calendar"/choice_path(scope).name
+    try:
+        if not still_current(scope) or day!=today():
+            return None
+        if report is None:
+            return _pause_dates(push.read(path),day)
+        if report.get("date",day)!=day:
+            return None
+        status=report.get("status")
+        if status=="no_issue" and report.get("date")==day and report.get("reason")=="scheduled_pause":
+            dates=_pause_dates(report,day)
+            if dates:
+                path.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+                push.write(path,dates)
+                return dates
+        if status in ("no_issue","ready","preparing","needs_generation","not_published","in_progress"):
+            path.unlink(missing_ok=True)
+    except OSError:
+        pass  # A cache failure must not interfere with real delivery.
+    return None
+
+
 def _pause_result(report,scope,channel,guard=None):
     # The ordinary short answer remains available if another channel won.
     day=report.get("date")
@@ -3211,6 +3252,8 @@ def claim(args,confirm_later=False,checked=None,*,initial_scope=None,guard=None,
                 return {"status":"inactive"}
             return deliver(report,args,confirm_later=confirm_later,timer_scope=scope)
         return deliver(report,args,confirm_later=confirm_later)
+    if not background and args.get("date")=="today" and not (first or trial or args.get("redo") or args.get("previous")):
+        _pause_cache(scope,today(),report)
     if (report.get("status")=="no_issue" and report.get("pause_notice") is True
             and initial_scope is None and first is None and not trial and not confirm_later
             and args.get("date")=="today" and not args.get("previous") and not args.get("redo")):
@@ -3240,10 +3283,8 @@ def scheduled_claim(args,confirm_later):
 
 
 def background_poll(args):
-    view=pref_check(background=True)
-    if view.get("status")!="configured":
-        return view
-    return rpc("poll_personalized_brief",args)
+    state,_=_scheduled_check(account_scope(),args,check_schedule=False)
+    return state
 
 
 def tool(name, args, confirm_later=False):
@@ -3299,16 +3340,42 @@ def auto_report(confirm_later=False):
     return background_delivery(_auto_report,confirm_later)
 
 
-def _auto_report(confirm_later, *, guard=None):
-    # 只查北京时间当天。停更、未发刊、首次设置中、已领取和暂停时不拉昨日内容。
-    if request("schedule", {"action": "show"}).get("enabled") is not True:
-        return {"status": "paused"}
+def _scheduled_check(scope,args,*,check_schedule=True,calendar=True):
+    # Always check online for a special issue or a revised calendar. The fallback
+    # applies only to reads, never to a claim, its recovery, or a receipt.
+    day=today()
+    def offline():
+        dates=calendar and _pause_cache(scope,day)
+        if dates:
+            return dict(status="no_issue",date=day,reason="scheduled_pause",**dates)
     try:
-        scope=account_scope()
+        if check_schedule and request("schedule", {"action": "show"}).get("enabled") is not True:
+            return {"status":"paused"},None
         view=pref_check(background=True)
         if view.get("status")!="configured":
-            return {"status":view["status"]}
-        state = rpc("poll_personalized_brief", {})
+            state=view
+        else:
+            state=rpc("poll_personalized_brief",args)
+    except (OSError,http.client.HTTPException) as exc:
+        if temporary_error(exc) or (isinstance(exc,urllib.error.HTTPError) and exc.code in (408,500)):
+            paused=offline()
+            if paused:
+                if isinstance(exc,urllib.error.HTTPError):
+                    exc.close()
+                return paused,None
+        raise
+    if calendar and state.get("status") in ("temporary_error","temporarily_unavailable","unavailable","request_failed"):
+        return offline() or state,None
+    if calendar and view.get("status")=="configured":
+        _pause_cache(scope,day,state)
+    return state,view
+
+
+def _auto_report(confirm_later, *, guard=None):
+    # 只查北京时间当天。停更、未发刊、首次设置中、已领取和暂停时不拉昨日内容。
+    scope=account_scope()
+    try:
+        state,view = _scheduled_check(scope,{},calendar=not confirm_later)
     except urllib.error.HTTPError as error:
         if error.code == 409:
             try:
@@ -3318,7 +3385,7 @@ def _auto_report(confirm_later, *, guard=None):
         raise
     if state.get("status")=="no_issue" and state.get("pause_notice") is True and not confirm_later:
         return _pause_result(state,scope,"scheduled",guard)
-    if state.get("status") not in ("ready", "preparing"):
+    if not view or view.get("status")!="configured" or state.get("status") not in ("ready", "preparing"):
         return {"status": state.get("status", "unavailable")}
     try:
         if account_scope()!=scope or request("schedule",{"action":"show"}).get("enabled") is not True:

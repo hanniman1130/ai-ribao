@@ -17,8 +17,8 @@ import member
 import urllib.error
 import weekly
 
-VERSION = "push3-fix35"
-RELEASE = "V1.0.0.030"
+VERSION = "push3-fix36"
+RELEASE = "V1.0.0.031"
 VERIFY_SECONDS = 420
 label = "com.ai-dailypaper.member-push"
 config = member.home / "push.json"
